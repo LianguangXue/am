@@ -54,12 +54,23 @@ class PortabilityTests(unittest.TestCase):
       home = Path(directory)
       with patch.object(AM.Path, "home", return_value=home), patch.dict(os.environ, {}, clear=True):
         self.assertEqual([row[1] for row in AM.transcript_sources()], [
-          home / ".claude/projects", home / ".codex/sessions", home / ".dsh/sessions",
+          home / ".claude/projects",
+          home / ".codex/sessions",
+          home / ".dsh/sessions",
+          home / ".gemini/antigravity/brain",
         ])
-        os.environ.update(CLAUDE_CONFIG_DIR="~/claude-profile", CODEX_HOME=str(home / "codex-profile"),
-                          DSH_HOME=str(home / "dsh-profile"), HOME=str(home))
+        os.environ.update(
+          CLAUDE_CONFIG_DIR="~/claude-profile",
+          CODEX_HOME=str(home / "codex-profile"),
+          DSH_HOME=str(home / "dsh-profile"),
+          ANTIGRAVITY_APP_DATA_DIR=str(home / "agy-profile"),
+          HOME=str(home),
+        )
         self.assertEqual([row[1] for row in AM.transcript_sources()], [
-          home / "claude-profile/projects", home / "codex-profile/sessions", home / "dsh-profile/sessions",
+          home / "claude-profile/projects",
+          home / "codex-profile/sessions",
+          home / "dsh-profile/sessions",
+          home / "agy-profile/brain",
         ])
         os.environ["CODEX_HOME"] = ""
         self.assertEqual(AM.transcript_sources()[1][1], home / ".codex/sessions")

@@ -136,7 +136,9 @@ Exit codes: `0` ok, `1` doctor found errors, `2` usage or unknown task.
 ## The resume brief
 
 `am brief` is the only thing a resuming agent needs to read. It is generated,
-never hand-written, and capped by `brief_tokens` in `config.json` (default 800).
+never hand-written, and capped by `brief_tokens` in `config.json` (default 800,
+or an explicit `--budget` override enforced over the full rendered output including
+delegate briefs).
 
 Five blocks, all mandatory:
 
@@ -244,7 +246,10 @@ routinely contains braces.
 **Incremental, and bounded.** Plain JSONL is read from a byte offset; a
 half-written trailing line is left for the next pass. The zstd session logs have
 no seekable frame boundary, so they are re-decompressed and deduplicated on
-their monotonic `seq`. Scans are limited by modification time (`--days`, default
+their monotonic `seq`. Directory traversal prunes nested `subagents/` sidechains
+and `agent-*.jsonl` transcripts, and scans check file `mtime` cutoffs and
+recency limits *before* running per-session scope parsing (`zstd -dc` or Codex
+header reads). Scans are limited by modification time (`--days`, default
 3) and by the newest N files per agent (`--max-sessions`, default 24).
 
 **No daemon.** `brief`, `status` and `handoff` run an incremental scan before

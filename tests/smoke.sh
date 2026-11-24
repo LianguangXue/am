@@ -12,6 +12,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AM="${1:-$REPO/bin/am}"
 WORK="$(mktemp -d)"
+export ANTIGRAVITY_APP_DATA_DIR="$WORK/empty-agy"
 SRV=""
 
 cleanup() {

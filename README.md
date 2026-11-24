@@ -2,7 +2,7 @@
 
 [![smoke](https://github.com/LianguangXue/am/actions/workflows/smoke.yml/badge.svg)](https://github.com/LianguangXue/am/actions/workflows/smoke.yml)
 
-`claude-code`, `codex` and `dsh` write to **one store on disk**. When one runs out
+`claude-code`, `codex`, `dsh`, and `antigravity` write to **one store on disk**. When one runs out
 of quota or dies mid-task, the next picks up from the artifacts instead of from
 scratch — and when the first comes back, it continues from whatever the second
 finished.
@@ -15,8 +15,12 @@ live status/phase, model and effort, heartbeat, observed tokens, errors and exac
 parent-session links. Filter by activity, attention, provider or search text. It reads
 bounded local indexes without invoking models or requiring an am task binding.
 See [dashboard usage](docs/DASHBOARD.zh-CN.md). The existing memory store is preserved.
-Version0.5.1 refuses to overwrite unreadable task, lease, config and handoff records;
+Version 0.5.1 refuses to overwrite unreadable task, lease, config and handoff records;
 read-only dashboard projections retain tolerant reads. See [store recovery](docs/STORE-INTEGRITY.zh-CN.md).
+Version 0.5.2 prunes transcript discovery (skipping subagent sidechains and filtering mtime before session-scope parsing), enforces `--budget` end-to-end in `am brief`, tightens delegate brief formatting, and surfaces delegate `permissions` in handoff/dashboard views.
+Version 0.5.3 refreshes `am serve` with a high-contrast light theme, structured **AM 任务中心** (`/#tasks`, `#task/<id>`) with per-task decision/result logs, task-grouped Delegate monitoring, and read-only quota, lease-health, loop-controller, `am_work`, and live tail activity panels.
+Version 0.5.4 adds Antigravity (`antigravity` · 反重力) session discovery, read-only SQLite `conversation_summaries.db` workspace/title lookup (excluding nested subagents), `transcript.jsonl` tool/prompt tailing, and parent-host linking with `delegate` (`antigravity-<sha256[:32]>`).
+Version 0.5.5 shows the recorded Delegate runtime in job details and exposes the serving AM version in `/api/state`.
 
 ```
 $ am brief --for codex
