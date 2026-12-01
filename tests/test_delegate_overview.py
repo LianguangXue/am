@@ -459,6 +459,9 @@ class AnalyticsTests(unittest.TestCase):
       self.assertEqual(result['coverage']['record_errors'], 0)
       self.assertEqual(result['inference_calls'], 0)
       totals = result['totals']
+      self.assertEqual(sum(totals["route_origin"].values()),totals["attempts"])
+      for group in result["groups"]:
+        self.assertEqual(sum(group["route_origin"].values()),group["attempts"])
       self.assertEqual((totals['work_items'], totals['attempts'], totals['unknown_work_item_attempts']), (7, 10, 1))
       self.assertEqual(totals['first_pass'],
                        {'accepted': 2, 'needs_work': 0, 'blocked': 0, 'pending': 2, 'unknown': 1,
@@ -513,6 +516,16 @@ class AnalyticsTests(unittest.TestCase):
         refreshed = API['delegate_analytics'](cfg)
         self.assertEqual(refreshed['totals']['attempts'], 0)
         self.assertEqual(refreshed['coverage']['record_errors'], 2)
+
+  def test_dispatch_origin_has_explicit_legacy_and_unknown_cases(self):
+    origin = API["_delegate_route_origin"]
+    base = {"agent":"r", "model":"m", "effort":"high"}
+    self.assertEqual(origin(base), "unknown")
+    self.assertEqual(origin({**base, "plan_id":None,"selection":None}), "fixed_pair")
+    self.assertEqual(origin({**base, "selection":{"requested":{"effort":"auto"}}}), "role_auto")
+    self.assertEqual(origin({**base, "plan_id":"p1"}), "cross_backend_plan")
+    self.assertEqual(origin({**base, "route_origin":"role_auto"}), "role_auto")
+    self.assertEqual(origin({**base, "selection":{"unexpected":1}}), "unknown")
 
   def test_large_parent_ledger_keeps_a_recent_execution_in_weekly_stats(self):
     with tempfile.TemporaryDirectory() as td:

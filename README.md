@@ -22,6 +22,7 @@ Version 0.5.3 refreshes `am serve` with a high-contrast light theme, structured 
 Version 0.5.4 adds Antigravity (`antigravity` · 反重力) session discovery, read-only SQLite `conversation_summaries.db` workspace/title lookup (excluding nested subagents), `transcript.jsonl` tool/prompt tailing, and parent-host linking with `delegate` (`antigravity-<sha256[:32]>`).
 Version 0.5.5 shows the recorded Delegate runtime in job details and exposes the serving AM version in `/api/state`.
 Version 0.5.6 links delegated jobs from nested Antigravity sessions to their top-level conversation and adds a parent-host filter.
+Version 0.6.1 shows dispatch-method counts, review rounds and the 15-minute deadline window in Delegate monitoring.
 Version 0.6.0 adds an on-demand seven-day Delegate view, observed checkpoint/progress details, separate worker and subject decisions, and activity labels for expired leases.
 
 ```

@@ -22,7 +22,7 @@ const common={effort:'high',created_at:now-120,elapsed_seconds:120,heartbeat_age
  review:'pending',collected_at:null,conversation:'unknown',has_thread:true,phase:'executing',warnings:[],worker_alive:true,backend_alive:true,
  observed_tokens:24500,cached_tokens:22000,active_commands:1,parent_host:'claude-code'};
 let jobs=[{...common,id:'j_live',task_id:'t',session_id:sid,label:'核对回放与冻结样本',work_item:'replay-check',agent:'codex-reviewer',provider_name:'codex',model:'gpt-6-astra',status:'running',waiting:true,
- computation_progress:{completed:2,total:7,observed_at:now}, checkpoint_at:now,checkpoint_file:'stage.manifest',checkpoint_note:'resume stage 2',native_wait_seconds:84},
+ computation_progress:{completed:2,total:7,observed_at:now}, checkpoint_at:now,checkpoint_file:'stage.manifest',checkpoint_note:'resume stage 2',native_wait_seconds:84,route_origin:"cross_backend_plan",review_round_number:2,review_of:"prior-review-id"},
  {...common,id:'j_failed',task_id:'t2',session_id:agyLogical,parent_host:'antigravity',label:'工作区准备失败',agent:'codex-builder',provider_name:'codex',model:'gpt-6.1-sol',status:'failed',waiting:false,error:'<img src=x onerror="window.pwned=1"> timeout',failure_kind:'infrastructure'},
  {...common,id:'j_complete',task_id:'t',session_id:sid,label:'整理研究结果',agent:'deepseek-docs',provider_name:'deepseek-company',model:'deepseek',status:'completed',waiting:false,review:'accepted',collected_at:now,conversation:'archived'},
  {...common,id:'j_native',task_id:'t3',session_id:logical,label:'原生宿主子任务',agent:'claude-explorer',provider_name:'claude',model:'sonnet',status:'cancelled',waiting:false}];
@@ -32,6 +32,7 @@ const leaseTasks=['recent','silent','unobserved'].map((activity,i)=>({id:activit
 const state={project:'fixture',store:'/fixture/.agents',generated:new Date().toISOString(),tasks:leaseTasks,sessions,hidden:[],active:['aaaaaaaa'],counts:{active:1,tasks_open:0,sessions:2},window_days:30,delegate_overview:overview()};
 const group={parent_host:'antigravity',provider:'codex',model:'gpt-6-sol',effort:'high',
  attempts:3,work_items:2,unknown_work_item_attempts:0,rework:1,infrastructure_failures:0,capacity_failures:0,
+ route_origin:{cross_backend_plan:2,role_auto:0,fixed_pair:1,unknown:0},
  first_pass:{accepted:1,needs_work:0,blocked:0,pending:0,unknown:1,outside_window:0,no_worker_attempt:0},
  subject_verdicts:{passed:0,'needs-work':1,blocked:0,unknown:2},
  usage:{cached_tokens:500,noncached_tokens:150,observed:2,unknown:1},
@@ -71,7 +72,7 @@ const analytics={sampled_at:now,window:{start:now-7*86400,end:now},totals:group,
  assert.equal(analyticsReads,1);
  assert.equal(await page.locator('[data-delegate-tab="analytics"]').getAttribute('aria-pressed'),'true');
  const stats=await page.locator('[data-analytics-group]').innerText();
- for(const phrase of ['每个已验收工作项','gpt-6-sol','未知 1','未缓存输入 + 缓存写入 + 输出 150','部分 1']){
+ for(const phrase of ['跨后端规划 2','固定模型组合 1','每个已验收工作项','gpt-6-sol','未知 1','未缓存输入 + 缓存写入 + 输出 150','部分 1']){
   assert(stats.includes(phrase),phrase);
  }
  assert((await page.locator('.job-warning').innerText()).includes('略过索引引用 2 项'));
@@ -121,7 +122,7 @@ const analytics={sampled_at:now,window:{start:now-7*86400,end:now},totals:group,
  assert.equal(await page.locator('[data-job-card]').count(),1);
  await page.locator('.delegate-entry').click();
  await page.locator('details[data-job="j_live"] summary').click();
- for(const phrase of ['最近观测进度 2 / 7','stage.manifest','resume stage 2','原生等待'])
+ for(const phrase of ['最近观测进度 2 / 7','stage.manifest','resume stage 2','原生等待','跨后端规划','复审轮次','prior-review-id'])
   assert((await page.locator('[data-job-card="j_live"]').innerText()).includes(phrase),phrase);
  jobs[0]={...jobs[0],status:'completed',waiting:false,finished_at:now+5,heartbeat_age_seconds:6};
  await page.waitForFunction(()=>document.querySelector('[data-job-card="j_live"] .job-top').textContent.includes('执行完成'),null,{timeout:6000});

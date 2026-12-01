@@ -53,7 +53,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 EVENT_TYPES = ("goal", "task", "claim", "decision", "cmd", "result", "blocker", "next", "done", "note")
 LEASE_DEFAULT_MIN = 45
@@ -2813,7 +2813,11 @@ def _delegate_overview(cfg: dict) -> dict:
         warnings.append("worker 身份已不在；记录可能未及时收尾，请先检查")
       if running and heartbeat_age is not None and heartbeat_age > 30:
         warnings.append("心跳超过30秒未更新；不等于计算失败")
-      if running and rem_timeout is not None and rem_timeout < 60:
+      if (job.get("status") == "running" and not job.get("cancel_requested") and not job.get("execution_finished_at")
+          and job.get("phase") == "executing" and number(job.get("execution_started_at")) is not None
+          and (number(job.get("timeout_seconds")) or 0) >= 3600 and rem_timeout is not None and 0 < rem_timeout <= 900):
+        warnings.append("已进入最后 15 分钟，请核对最近进度和阶段产物，决定延时或收尾")
+      elif running and rem_timeout is not None and rem_timeout < 60:
         warnings.append("距离执行超时不足60秒")
       if denials:
         warnings.append(f"检测到 {len(denials)} 次工具权限拦截")
@@ -2845,6 +2849,9 @@ def _delegate_overview(cfg: dict) -> dict:
       subject = job.get("subject_verdict")
       row["subject_verdict"] = subject if subject in ("passed", "needs-work", "blocked") else None
       row["worker_review"] = _delegate_worker_review(job)
+      row["route_origin"] = _delegate_route_origin(job)
+      row["review_round_number"] = _finite_number(job.get("review_round_number"))
+      row["review_of"] = job.get("review_of") if valid(job.get("review_of")) else None
       selection = job.get("selection")
       row["route_reason"] = _safe_preview_text(selection.get("reason"), 320) if isinstance(selection, dict) else ""
       row.update({
@@ -2985,6 +2992,25 @@ def _delegate_analytics_metrics(job: dict, stamp: float) -> dict:
   elif total is None and (last := number(wait.get("elapsed_seconds"))) is not None:
     seconds, confidence = last, "partial"
   return {"usage": usage, "wall": wall, "active": active, "wait": seconds, "wait_coverage": confidence}
+
+
+ROUTE_METHODS = ("cross_backend_plan", "role_auto", "fixed_pair", "unknown")
+
+
+def _delegate_route_origin(job: dict) -> str:
+  """Use recorded dispatch evidence; older rows without selection provenance remain unknown."""
+  origin = job.get("route_origin")
+  if isinstance(origin, str) and origin in ROUTE_METHODS:
+    return origin
+  if job.get("plan_id"):
+    return "cross_backend_plan"
+  selection = job.get("selection")
+  request = selection.get("requested") if isinstance(selection, dict) else None
+  if isinstance(request, dict) and "auto" in (request.get("model"), request.get("effort")):
+    return "role_auto"
+  if "plan_id" in job and "selection" in job and selection is None and all(job.get(k) for k in ("agent", "model", "effort")):
+    return "fixed_pair"
+  return "unknown"
 
 
 def _delegate_worker_review(job: dict) -> str:
@@ -3150,7 +3176,7 @@ def _delegate_analytics(root: Path, stamp: float) -> dict:
     jobs[jid] = {
       "task": tid, "item": item, "created": created,
       "group": (sessions.get(sid), *(dimension(job.get(k)) for k in ("provider_name", "model", "effort"))),
-      "subject": subject, "review": _delegate_worker_review(job),
+      "subject": subject, "review": _delegate_worker_review(job), "route_origin": _delegate_route_origin(job),
       "infrastructure": job.get("failure_kind") == "infrastructure",
       "capacity": job.get("failure_kind") == "capacity",
       "pre_inference": (job.get("inference_state") == "not_started"
@@ -3204,6 +3230,7 @@ def _aggregate_delegate_analytics(result: dict, jobs: dict[str, dict],
       "infrastructure_failures": 0, "capacity_failures": 0,
       "accepted_item_cost": {"items": 0, "measured_usage_items": 0, "measured_time_items": 0,
                              "noncached_tokens_sum": 0, "elapsed_seconds_sum": 0, "cross_route_items": 0},
+      "route_origin": dict.fromkeys(ROUTE_METHODS, 0),
       "first_pass": dict.fromkeys(
         ("accepted", "needs_work", "blocked", "pending", "unknown", "outside_window", "no_worker_attempt"), 0),
       "subject_verdicts": dict.fromkeys(("passed", "needs-work", "blocked", "unknown"), 0),
@@ -3233,6 +3260,7 @@ def _aggregate_delegate_analytics(result: dict, jobs: dict[str, dict],
         touched.setdefault((tid, item), {})[group] = None
       for b in (totals, groups[group]):
         b["attempts"] += 1
+        b["route_origin"][a["route_origin"]] += 1
         b["unknown_work_item_attempts"] += item is None
         b["infrastructure_failures"] += a["infrastructure"]
         b["capacity_failures"] += a["capacity"]
@@ -3977,6 +4005,7 @@ const cut = (v,n) => { const t = String(v ?? ''); return t.length > n ? t.slice(
 const dur = m => m < 90 ? m + 'm' : (m < 2160 ? Math.floor(m/60) + 'h' : Math.floor(m/1440) + 'd' + Math.floor(m%1440/60) + 'h');
 const chip = (c,t) => `<span class="chip ${c}">${esc(t)}</span>`;
 const live = q => q <= 2 ? 'live' : (q <= 15 ? 'idle' : '');
+const ROUTE_LABELS = {cross_backend_plan:'跨后端规划',role_auto:'角色内选型',fixed_pair:'固定模型组合',unknown:'未记录'};
 const AGENTS = ['claude-code','antigravity','codex','dsh'];
 const AGENT_LABELS = {'claude-code':'claude-code','antigravity':'antigravity · 反重力','codex':'codex','dsh':'dsh'};
 const agentLabel = a => AGENT_LABELS[a] || a || 'unknown';
@@ -4311,7 +4340,8 @@ function jobCard(j){
     <details class="job-details" data-job="${esc(j.id)}"><summary>任务详情与诊断</summary><dl>
       ${kv('任务 ID',j.id)}${kv('工作项',j.work_item)}${kv('主会话',j.session_id)}
       ${kv('Delegate 版本',j.delegate_version||'未记录')}${kv('创建',time(j.created_at))}${kv('结束',time(j.finished_at))}
-      ${j.route_reason?kv('选模依据',j.route_reason):''}
+      ${kv('派发方式',ROUTE_LABELS[j.route_origin]||'未记录')}${j.route_reason?kv('选模依据',j.route_reason):''}
+      ${j.review_round_number?kv('复审轮次',j.review_round_number):''}${j.review_of?kv('复审来源',j.review_of):''}
       ${kv('原生等待',j.native_wait_seconds==null?'未观测':duration(j.native_wait_seconds)+(j.native_wait_partial?'（部分记录）':''))}
       ${j.checkpoint_at?kv('等待前检查点',time(j.checkpoint_at)):''}${j.checkpoint_note?kv('续跑说明',j.checkpoint_note):''}
       ${j.checkpoint_file?kv('已保存阶段产物',j.checkpoint_file):''}
@@ -4652,6 +4682,7 @@ function renderDelegateAnalytics(){
     const f=g.first_pass, w=g.wall_time, n=g.native_wait, u=g.usage, s=g.subject_verdicts, a=g.accepted_item_cost;
     return `<dl class="kv">
       <dt>工作项 / 执行</dt><dd>${g.work_items} 项 / ${g.attempts} 次 · 缺少工作项标识 ${g.unknown_work_item_attempts} 次</dd>
+      ${g.route_origin?`<dt>执行的派发方式</dt><dd>${Object.entries(ROUTE_LABELS).map(([k,label])=>label+' '+formatNumber(g.route_origin[k])).join(' · ')}</dd>`:''}
       <dt>首轮成果验收</dt><dd>通过 ${f.accepted} · 需返工 ${f.needs_work} · 受阻 ${f.blocked} · 待定 ${f.pending} · 未知 ${f.unknown} · 首轮在窗口前 ${f.outside_window} · 仅观测到未启动推理 ${f.no_worker_attempt}</dd>
       <dt>确认返工</dt><dd>${g.rework} 项 · 基础设施失败 ${g.infrastructure_failures} 次 · 容量失败 ${g.capacity_failures} 次</dd>
       <dt>被审对象结论</dt><dd>通过 ${s.passed} · 需修改 ${s['needs-work']} · 受阻 ${s.blocked} · 未记录 ${s.unknown}</dd>
