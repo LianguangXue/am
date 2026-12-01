@@ -53,7 +53,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "0.5.5"
+VERSION = "0.6.0"
 
 EVENT_TYPES = ("goal", "task", "claim", "decision", "cmd", "result", "blocker", "next", "done", "note")
 LEASE_DEFAULT_MIN = 45
@@ -847,9 +847,11 @@ def _antigravity_summaries(brain_dir: Path) -> dict[str, dict[str, Any]]:
       conn = sqlite3.connect(str(db_path), timeout=1.0)
       conn.execute("PRAGMA query_only = ON")
     try:
+      columns = {row[1] for row in conn.execute("PRAGMA table_info(conversation_summaries)")}
+      order = " ORDER BY last_modified_time DESC" if "last_modified_time" in columns else ""
       rows = conn.execute(
         "SELECT conversation_id, title, workspace_uris, parent_conversation_id, "
-        "nesting_depth, status, agent_name FROM conversation_summaries LIMIT 2000"
+        "nesting_depth, status, agent_name FROM conversation_summaries" + order + " LIMIT 2000"
       ).fetchall()
     finally:
       conn.close()
@@ -2463,6 +2465,9 @@ DELEGATE_VIEW_CACHE: dict = {}
 DELEGATE_RECORD_CACHE: dict = {}
 DELEGATE_VIEW_LOCK = threading.RLock()
 DELEGATE_ACTIVE = {"queued", "running", "cancelling", "orphaned", "archiving"}
+DELEGATE_ANALYTICS_LOCK = threading.Lock()
+DELEGATE_ANALYTICS_CACHE: dict[str, tuple[float, dict]] = {}
+DELEGATE_ANALYTICS_LIMITS = {"tasks": 1000, "active": 64, "jobs": 3000, "jobs_per_task": 256, "task_bytes": 4_000_000}
 
 _SECRET_PEM_RE = re.compile(
   r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
@@ -2669,6 +2674,24 @@ def _delegate_loops_info(root: Path, loop_ids: list[str], stamp: float,
   return out
 
 
+def _wait_diagnostics(job: dict) -> dict:
+  """Project the latest saved checkpoint and independently reported progress without reading workspace files."""
+  checkpoints = [rec for rec in (job.get("wait_checkpoint"), job.get("progress_checkpoint")) if isinstance(rec, dict)]
+  latest = sorted(checkpoints, key=lambda rec: _finite_number(rec.get("recorded_at")) or 0, reverse=True)
+  checkpoint = next((rec for rec in latest if rec.get("note")), latest[0] if latest else {})
+  artifact = job.get("last_wait_artifact") or checkpoint.get("artifact")
+  progress = job.get("computation_progress")
+  counts = None
+  if isinstance(progress, dict) and progress.get("status") == "reported":
+    done, total = (_finite_number(progress.get(k)) for k in ("completed", "total"))
+    if type(done) is int and type(total) is int and 0 <= done <= total and total > 0:
+      counts = {"completed": done, "total": total, "observed_at": _finite_number(progress.get("observed_at"))}
+  return {"computation_progress": counts,
+          "checkpoint_note": _safe_preview_text(checkpoint.get("note"), 500),
+          "checkpoint_file": _safe_preview_text(artifact.get("file"), 240) if isinstance(artifact, dict) else "",
+          "checkpoint_at": _finite_number(checkpoint.get("recorded_at"))}
+
+
 def delegate_overview(cfg: dict) -> dict:
   """Read current indexed jobs with bounded I/O; never call or mutate a worker."""
   with DELEGATE_VIEW_LOCK:
@@ -2777,6 +2800,7 @@ def _delegate_overview(cfg: dict) -> dict:
           sessions[sid] = {}
       parent = sessions[sid]
       archive = job.get("cli_session") or job.get("codex_session") or {}
+      archive = archive if isinstance(archive, dict) else {}
       running = job.get("status") in DELEGATE_ACTIVE
       wait = job.get("worker_wait") or {}
       heartbeat_age = age(job.get("heartbeat"))
@@ -2795,16 +2819,11 @@ def _delegate_overview(cfg: dict) -> dict:
         warnings.append(f"检测到 {len(denials)} 次工具权限拦截")
       if job.get("status") == "orphaned":
         warnings.append("后端清理尚未确认，请勿直接重复派发写任务")
-      raw = job.get("usage_delta") if job.get("provider", {}).get("kind") == "codex" else job.get("usage")
-      tokens = cached_tokens = None
-      if isinstance(raw, dict):
-        codex = job.get("provider", {}).get("kind") == "codex"
-        keys = ("inputTokens", "outputTokens") if codex else ("input_tokens", "output_tokens")
-        if all(number(raw.get(k)) is not None for k in keys):
-          tokens = sum(raw[k] for k in keys)
-          cached_tokens = raw.get("cachedInputTokens", 0) if codex else raw.get("cache_read_input_tokens", 0)
-          if not codex:
-            tokens += sum(number(raw.get(k)) or 0 for k in ("cache_read_input_tokens", "cache_creation_input_tokens"))
+      metrics = _delegate_analytics_metrics(job, stamp)
+      cached_tokens = tokens = None
+      if metrics["usage"] is not None:
+        cached_tokens, noncached = metrics["usage"]
+        tokens = cached_tokens + noncached
       start = number(job.get("execution_started_at")) or number(job.get("created_at"))
       finish = stamp if running else number(job.get("finished_at"))
       exec_env = job.get("execution_environment") if isinstance(job.get("execution_environment"), dict) else {}
@@ -2822,6 +2841,12 @@ def _delegate_overview(cfg: dict) -> dict:
       row = {k: job.get(k) if isinstance(job.get(k), str) else None for k in
              ("id", "session_id", "task_id", "work_item", "agent", "provider_name", "model", "effort", "permissions",
               "status", "review", "phase", "last_event", "progress_event", "inference_state", "failure_kind")}
+      row.update(_wait_diagnostics(job))
+      subject = job.get("subject_verdict")
+      row["subject_verdict"] = subject if subject in ("passed", "needs-work", "blocked") else None
+      row["worker_review"] = _delegate_worker_review(job)
+      selection = job.get("selection")
+      row["route_reason"] = _safe_preview_text(selection.get("reason"), 320) if isinstance(selection, dict) else ""
       row.update({
         "delegate_version": (job["delegate_version"] if isinstance(job.get("delegate_version"), str)
                              and re.fullmatch(r"\d{1,6}\.\d{1,6}\.\d{1,6}", job["delegate_version"]) else None),
@@ -2847,6 +2872,8 @@ def _delegate_overview(cfg: dict) -> dict:
         "worker_alive": worker_alive,
         "backend_alive": alive(job.get("backend_identity")) if running else None,
         "waiting": wait.get("state") == "waiting",
+        "native_wait_seconds": metrics["wait"],
+        "native_wait_partial": metrics["wait_coverage"] == "partial",
         "wait_state": wait.get("state") if isinstance(wait.get("state"), str) else None,
         "active_commands": len(job.get("active_commands") or []),
         "observed_tokens": number(tokens),
@@ -2884,7 +2911,7 @@ def _delegate_overview(cfg: dict) -> dict:
     "completed": sum(j.get("status") == "completed" for j in jobs_list),
     "uncollected": sum(j.get("status") not in DELEGATE_ACTIVE and not j.get("collected_at") for j in jobs_list),
     "awaiting_review": sum(bool(j.get("collected_at")) and j.get("review") == "pending" for j in jobs_list),
-    "accepted": sum(j.get("review") == "accepted" for j in jobs_list),
+    "accepted": sum(j.get("worker_review") == "accepted" for j in jobs_list),
     "observed_tokens_total": sum(int(j["observed_tokens"]) for j in jobs_list if j["observed_tokens"] is not None),
     "cached_tokens_total": sum(int(j["cached_tokens"]) for j in jobs_list if j["cached_tokens"] is not None),
   }
@@ -2917,6 +2944,359 @@ def _delegate_overview(cfg: dict) -> dict:
   return result
 
 
+def _delegate_analytics_metrics(job: dict, stamp: float) -> dict:
+  """Project provider counters, wall time and native wait evidence for one job."""
+  number = _finite_number
+  provider = job.get("provider")
+  kind = provider.get("kind") if isinstance(provider, dict) else None
+  codex = kind == "codex" or (not kind and job.get("provider_name") == "codex")
+  raw = job.get("usage_delta" if codex else "usage")
+  usage = None
+  if isinstance(raw, dict):
+    keys = (("inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteInputTokens") if codex else
+            ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    counts = [raw.get(keys[0]), raw.get(keys[1]), raw.get(keys[2], 0), raw.get(keys[3], 0)]
+    # Older agy records alias camel-case inputs without proving how cached inputs overlap.
+    ambiguous = kind == "antigravity" and "inputTokens" in raw and counts[2] != 0
+    if not ambiguous and all(type(n) is int and number(n) is not None for n in counts):
+      inputs, output, cached, write = counts
+      uncached = inputs - cached - write if codex else inputs
+      if uncached >= 0:
+        usage = (cached, uncached + write + output)
+
+  created = number(job.get("created_at"))
+  finish = number(job.get("finished_at"))
+  status = job.get("status")
+  active = finish is None and isinstance(status, str) and status in DELEGATE_ACTIVE
+  end = stamp if active else finish
+  wall = end - created if created is not None and end is not None and created <= end <= stamp else None
+
+  wait = job.get("worker_wait")
+  wait = wait if isinstance(wait, dict) else {}
+  total = number(job.get("worker_wait_total_seconds"))
+  seconds, confidence = total, "complete" if total is not None else "unknown"
+  if wait.get("state") == "waiting":
+    started = number(wait.get("started_at"))
+    if active and created is not None and started is not None and created <= started <= stamp:
+      seconds = (total or 0) + (stamp - started)
+      confidence = "live" if total is not None else "partial"
+    elif total is not None:
+      confidence = "partial"
+  elif total is None and (last := number(wait.get("elapsed_seconds"))) is not None:
+    seconds, confidence = last, "partial"
+  return {"usage": usage, "wall": wall, "active": active, "wait": seconds, "wait_coverage": confidence}
+
+
+def _delegate_worker_review(job: dict) -> str:
+  """Classify acceptance of the report using only attributable review evidence."""
+  status = job.get("status")
+  if isinstance(status, str) and status in DELEGATE_ACTIVE:
+    return "pending"
+  if status != "completed" or job.get("error"):
+    return "unknown"
+  review = job.get("review")
+  if review in ("accepted", "pending"):
+    return review
+  if review in ("needs-work", "blocked"):
+    role = job.get("role")
+    profile = job.get("task_profile")
+    legacy_writer = (
+      not job.get("review_gate") and job.get("workflow") != "gate-review"
+      and not str(job.get("agent") or "").endswith("-reviewer")
+      and not (isinstance(profile, dict) and profile.get("kind") == "review")
+      and isinstance(role, dict) and role.get("workspace") == "worktree"
+    )
+    # Verification writes the subject key even when no subject was graded.
+    if "subject_verdict" in job or legacy_writer:
+      return "needs_work" if review == "needs-work" else "blocked"
+  return "unknown"
+
+
+def delegate_analytics(cfg: dict) -> dict:
+  """Return a cached seven-day snapshot without sharing the live overview lock."""
+  root = Path(cfg.get("delegate_state_dir") or os.environ.get("DELEGATE_STATE_DIR") or
+              Path.home() / ".claude/delegate").expanduser().resolve()
+  with DELEGATE_ANALYTICS_LOCK:
+    key = str(root)
+    stamp = time.time()
+    cached = DELEGATE_ANALYTICS_CACHE.get(key)
+    if cached and 0 <= stamp - cached[0] < 60:
+      return cached[1]
+    result = _delegate_analytics(root, stamp)
+    if key not in DELEGATE_ANALYTICS_CACHE and len(DELEGATE_ANALYTICS_CACHE) >= 8:
+      DELEGATE_ANALYTICS_CACHE.pop(next(iter(DELEGATE_ANALYTICS_CACHE)))
+    DELEGATE_ANALYTICS_CACHE[key] = (stamp, result)
+    return result
+
+
+def _delegate_analytics(root: Path, stamp: float) -> dict:
+  """Read bounded indexes and aggregate attempts independently of task creation date."""
+  start = stamp - 7 * 86400
+  limits = DELEGATE_ANALYTICS_LIMITS
+  coverage = {"limits": dict(limits), "index": {}, "tasks_read": 0, "job_reads": 0, "jobs_read": 0,
+              "record_errors": 0, "task_refs_omitted": 0, "active_refs_omitted": 0,
+              "job_refs_omitted": 0, "retention_limit_reached": False, "unplaced_jobs": 0}
+  result = {
+    "window": {"start": start, "end": stamp, "basis": "job.created_at", "bounds": "inclusive"},
+    "sampled_at": stamp, "source": str(root), "inference_calls": 0, "coverage": coverage,
+    "method": {
+      "work_items": "Distinct (task_id, work_item). Group counts can overlap when a work item switches routes.",
+      "first_pass": "Current recorded review of the earliest dispatch, excluding recorded not_started failures/cancellations. "
+                    "Older dispatches are outside_window; gaps make first pass unknown. "
+                    "Attribution is to the first eligible in-window route.",
+      "rework": "Work items with explicit worker needs-work in the window, assigned to its first such attempt.",
+      "subject": "Optional subject verdict on each attempt, separate from worker report review.",
+      "usage": "Observed Codex usage_delta or invocation usage. Noncached = uncached input + cache write + output.",
+      "accepted_item_cost": "Complete in-window histories only. Sum worker usage through the first currently accepted "
+                            "deliverable, grouped by that accepting route. Elapsed time runs from first dispatch "
+                            "to the accepted attempt finishing; parent review latency is unavailable.",
+      "wall": "Dispatch to finish, or dispatch to snapshot for open attempts. Whole-attempt time.",
+      "wait": "Sum of finished native waits plus an observed live wait. Legacy last-wait only is partial.",
+      "index": "Retained task-index and active.json. All retained parents can contribute, including old tasks. "
+               "Read newest job references across parents first. Cleared or evicted records may be missing.",
+    },
+  }
+  tasks: dict[str, tuple[str, list[str], set[str]]] = {}
+  sessions: dict[str, str | None] = {}
+  jobs: dict[str, dict] = {}
+  seen_jobs: set[str] = set()
+  gaps: set[str] = set()
+
+  def read(name: str, *, max_bytes: int = 2_000_000) -> Any:
+    return _read_regular_json(root / name, stamp, use_cache=False, max_bytes=max_bytes)
+
+  def index(name: str) -> list:
+    try:
+      rows = read(name)
+      if not isinstance(rows, list):
+        raise ValueError("invalid index")
+      coverage["index"][name] = "read"
+      return rows
+    except FileNotFoundError:
+      coverage["index"][name] = "missing"
+    except (OSError, ValueError, RecursionError):
+      coverage["index"][name] = "unreadable"
+      coverage["record_errors"] += 1
+    return []
+
+  active_ids = index("active.json")
+  active_set = {jid for jid in active_ids[-limits["active"]:] if _valid_delegate_id(jid)}
+
+  def read_task(tid: str) -> None:
+    if tid in tasks or tid in gaps:
+      return
+    try:
+      task = read(f"task-{tid}.json", max_bytes=limits["task_bytes"])
+      if (not isinstance(task, dict) or task.get("id") != tid or not _valid_delegate_id(task.get("session_id"))
+          or not isinstance(task.get("jobs"), list)):
+        raise ValueError("task identity or index mismatch")
+      refs = task["jobs"]
+      ids = [jid for jid in reversed(refs[-limits["jobs_per_task"]:]) if _valid_delegate_id(jid)]
+      if len(refs) > limits["jobs_per_task"] and active_set:
+        ids.extend(jid for jid in reversed(refs[:-limits["jobs_per_task"]]) if isinstance(jid, str) and jid in active_set)
+      omitted = len(refs) - len(ids)
+      if omitted:
+        gaps.add(tid)
+        coverage["job_refs_omitted"] += omitted
+      tasks[tid] = (task["session_id"], list(dict.fromkeys(ids)), set(ids))
+      coverage["tasks_read"] += 1
+    except (OSError, ValueError, RecursionError):
+      gaps.add(tid)
+      coverage["record_errors"] += 1
+
+  def dimension(value: object) -> str | None:
+    return (_safe_preview_text(value, 120) or None) if isinstance(value, str) else None
+
+  def read_job(jid: str, from_active: bool = False) -> None:
+    if jid in seen_jobs:
+      return
+    seen_jobs.add(jid)
+    coverage["job_reads"] += 1
+    try:
+      job = read(f"job-{jid}.json")
+      tid = job.get("task_id") if isinstance(job, dict) else None
+      if not _valid_delegate_id(tid) or job.get("id") != jid:
+        raise ValueError("job identity mismatch")
+      if from_active:
+        read_task(tid)
+      if tid not in tasks or job.get("session_id") != tasks[tid][0] or jid not in tasks[tid][2]:
+        raise ValueError("job ownership mismatch")
+    except (OSError, ValueError, RecursionError):
+      coverage["record_errors"] += 1
+      return
+    sid = tasks[tid][0]
+    created = _finite_number(job.get("created_at"))
+    item = job.get("work_item")
+    item = item if _valid_delegate_id(item) else None
+    if created is None or created > stamp or item is None:
+      gaps.add(tid)
+    if created is None or created > stamp:
+      coverage["unplaced_jobs"] += 1
+    subject = job.get("subject_verdict")
+    subject = subject if subject in ("passed", "needs-work", "blocked") else None
+    if created is not None and start <= created <= stamp and sid not in sessions:
+      sessions[sid] = None
+      try:
+        parent = read(f"session-{sid}.json")
+        if not isinstance(parent, dict):
+          raise ValueError("invalid session record")
+        host = dimension(parent.get("host_kind", "claude"))
+        sessions[sid] = "claude-code" if host == "claude" else host
+      except FileNotFoundError:
+        pass
+      except (OSError, ValueError, RecursionError):
+        coverage["record_errors"] += 1
+    metrics = _delegate_analytics_metrics(job, stamp)
+    jobs[jid] = {
+      "task": tid, "item": item, "created": created,
+      "group": (sessions.get(sid), *(dimension(job.get(k)) for k in ("provider_name", "model", "effort"))),
+      "subject": subject, "review": _delegate_worker_review(job),
+      "infrastructure": job.get("failure_kind") == "infrastructure",
+      "capacity": job.get("failure_kind") == "capacity",
+      "pre_inference": (job.get("inference_state") == "not_started"
+                        and job.get("status") in ("failed", "cancelled", "timed_out")
+                        and not any(metrics["usage"] or ())),
+      **metrics,
+    }
+
+  task_ids = index("task-index.json")
+  coverage["retention_limit_reached"] = len(task_ids) >= 1000
+  coverage["task_refs_omitted"] = len(task_ids)
+  for tid in reversed(task_ids[-limits["tasks"]:]):
+    if _valid_delegate_id(tid):
+      coverage["task_refs_omitted"] -= 1
+      read_task(tid)
+  coverage["active_refs_omitted"] = len(active_ids)
+  for jid in reversed(active_ids[-limits["active"]:]):
+    if _valid_delegate_id(jid) and len(seen_jobs) < limits["jobs"]:
+      coverage["active_refs_omitted"] -= 1
+      read_job(jid, from_active=True)
+  # A recent retry can belong to any retained parent. Give each parent's latest
+  # reference a chance before considering its second-latest reference.
+  for offset in range(max((len(ids) for _, ids, _ in tasks.values()), default=0)):
+    for _, ids, _ in tasks.values():
+      if len(seen_jobs) >= limits["jobs"]:
+        break
+      if offset < len(ids):
+        read_job(ids[offset])
+    if len(seen_jobs) >= limits["jobs"]:
+      break
+  for tid, (_, ids, _) in tasks.items():
+    for jid in ids:
+      if jid not in seen_jobs:
+        coverage["job_refs_omitted"] += 1
+      if jid not in jobs or jobs[jid]["task"] != tid:
+        gaps.add(tid)
+  coverage["jobs_read"] = len(jobs)
+  coverage["tasks_with_history_gaps"] = len(gaps)
+  return _aggregate_delegate_analytics(result, jobs, tasks, gaps)
+
+
+def _aggregate_delegate_analytics(result: dict, jobs: dict[str, dict],
+                                  tasks: dict, gaps: set[str]) -> dict:
+  """Count attempt telemetry and attribute each work-item outcome only once."""
+  start, end = (result["window"][k] for k in ("start", "end"))
+  dimensions = ("parent_host", "provider", "model", "effort")
+
+  def bucket() -> dict:
+    return {
+      "attempts": 0, "work_items": 0, "unknown_work_item_attempts": 0, "rework": 0,
+      "infrastructure_failures": 0, "capacity_failures": 0,
+      "accepted_item_cost": {"items": 0, "measured_usage_items": 0, "measured_time_items": 0,
+                             "noncached_tokens_sum": 0, "elapsed_seconds_sum": 0, "cross_route_items": 0},
+      "first_pass": dict.fromkeys(
+        ("accepted", "needs_work", "blocked", "pending", "unknown", "outside_window", "no_worker_attempt"), 0),
+      "subject_verdicts": dict.fromkeys(("passed", "needs-work", "blocked", "unknown"), 0),
+      "usage": {"cached_tokens": None, "noncached_tokens": None, "observed": 0, "unknown": 0},
+      "wall_time": {"seconds": None, "observed": 0, "active": 0, "unknown": 0},
+      "native_wait": {"seconds": None, "complete": 0, "live": 0, "partial": 0, "unknown": 0},
+    }
+
+  totals = bucket()
+  groups: dict[tuple, dict] = {}
+  touched: dict[tuple[str, str], dict[tuple, None]] = {}
+  history: dict[tuple[str, str], list[dict]] = {}
+  for tid, (_, refs, _) in tasks.items():
+    for jid in reversed(refs):  # Registration order breaks equal timestamp ties.
+      a = jobs.get(jid)
+      if not a or a["task"] != tid:
+        continue
+      created, item, group = a["created"], a["item"], a["group"]
+      if item is not None and created is not None and created <= end:
+        history.setdefault((tid, item), []).append(a)
+      if created is None or not start <= created <= end:
+        continue
+      if group not in groups:
+        groups[group] = {**dict(zip(dimensions, group)), **bucket(), "job_ids": []}
+      groups[group]["job_ids"].append(jid)
+      if item is not None:
+        touched.setdefault((tid, item), {})[group] = None
+      for b in (totals, groups[group]):
+        b["attempts"] += 1
+        b["unknown_work_item_attempts"] += item is None
+        b["infrastructure_failures"] += a["infrastructure"]
+        b["capacity_failures"] += a["capacity"]
+        b["subject_verdicts"][a["subject"] or "unknown"] += 1
+        usage, wall, wait = (b[k] for k in ("usage", "wall_time", "native_wait"))
+        if a["usage"] is None:
+          usage["unknown"] += 1
+        else:
+          usage["observed"] += 1
+          for key, count in zip(("cached_tokens", "noncached_tokens"), a["usage"]):
+            usage[key] = (usage[key] or 0) + count
+        if a["wall"] is None:
+          wall["unknown"] += 1
+        else:
+          wall["observed"] += 1
+          wall["active"] += a["active"]
+          wall["seconds"] = (wall["seconds"] or 0) + a["wall"]
+        wait[a["wait_coverage"]] += 1
+        if a["wait"] is not None:
+          wait["seconds"] = (wait["seconds"] or 0) + a["wait"]
+
+  totals["work_items"] = len(touched)
+  for key, item_groups in touched.items():
+    for group in item_groups:
+      groups[group]["work_items"] += 1
+    chain = sorted(history.get(key, []), key=lambda a: a["created"])
+    attempts = [row for row in chain if not row["pre_inference"]]
+    if chain and key[0] not in gaps and chain[0]["created"] >= start:
+      for i, row in enumerate(chain):
+        if row["review"] != "accepted":
+          continue
+        through_acceptance = chain[:i + 1]
+        has_usage = all(r["pre_inference"] or (r["usage"] is not None and not r["active"]) for r in through_acceptance)
+        for b in (totals, groups[row["group"]]):
+          cost = b["accepted_item_cost"]
+          cost["items"] += 1
+          cost["cross_route_items"] += any(r["group"] != row["group"] for r in through_acceptance)
+          if has_usage:
+            cost["measured_usage_items"] += 1
+            cost["noncached_tokens_sum"] += sum(r["usage"][1] for r in through_acceptance if r["usage"] is not None)
+          if row["wall"] is not None:
+            cost["measured_time_items"] += 1
+            cost["elapsed_seconds_sum"] += row["created"] + row["wall"] - chain[0]["created"]
+        break
+    window = [a for a in attempts if a["created"] >= start]
+    if not window:
+      first = "unknown" if key[0] in gaps else "outside_window" if attempts else "no_worker_attempt"
+      totals["first_pass"][first] += 1
+      groups[next(iter(item_groups))]["first_pass"][first] += 1
+      continue
+    first = ("outside_window" if attempts[0]["created"] < start else
+             "unknown" if key[0] in gaps else window[0]["review"])
+    totals["first_pass"][first] += 1
+    groups[window[0]["group"]]["first_pass"][first] += 1
+    rework = next((a for a in window if a["review"] == "needs_work"), None)
+    if rework is not None:
+      totals["rework"] += 1
+      groups[rework["group"]]["rework"] += 1
+
+  result["totals"] = totals
+  result["groups"] = sorted(groups.values(), key=lambda b: (-b["attempts"], *(b[k] or "" for k in dimensions)))
+  return result
+
+
 def dashboard_session_ids(row: dict) -> list[str]:
   """Match exact Claude IDs and the native-host hashes without guessing short IDs."""
   native = str(row.get("session") or "")
@@ -2927,6 +3307,32 @@ def dashboard_session_ids(row: dict) -> list[str]:
   if row.get("agent") in {"codex", "dsh", "antigravity"} and native:
     result.append(row["agent"] + "-" + hashlib.sha256(native.encode()).hexdigest()[:32])
   return result
+
+
+def dashboard_antigravity_aliases(rows: list[dict]) -> dict[str, list[str]]:
+  """Map nested Antigravity Delegate sessions to their visible top-level conversation."""
+  roots = {row["session"] for row in rows if row["agent"] == "antigravity"}
+  if not roots:
+    return {}
+  brain = next(path for agent, path, _ in transcript_sources() if agent == "antigravity")
+  children: dict[str, list[str]] = {}
+  for native, meta in _antigravity_summaries(brain).items():
+    parent = meta["parent_conversation_id"]
+    if parent and native not in roots:
+      children.setdefault(parent, []).append(native)
+  aliases: dict[str, list[str]] = {}
+  seen = set(roots)
+  for root in sorted(roots):
+    pending = list(children.get(root, []))
+    while pending:
+      native = pending.pop()
+      if native in seen:
+        continue
+      seen.add(native)
+      sid = "antigravity-" + hashlib.sha256(native.encode()).hexdigest()[:32]
+      aliases.setdefault(root, []).append(sid)
+      pending.extend(children.get(native, []))
+  return aliases
 
 
 def _task_journal_index(events: list[dict]) -> dict[str, dict[str, Any]]:
@@ -3063,6 +3469,10 @@ def _monitor_payload(am: Path, tasks: list[dict], sessions: list[dict], events: 
       t.get("status") == "blocked" or bool(t.get("lease_expired")) or bool(t.get("idle"))
       for t in inflight
     ),
+    "expired_leases": {
+      state: sum(t.get("expired_lease_activity") == state for t in inflight)
+      for state in ("recent", "silent", "unobserved")
+    },
     "missing_accept": sum(not t.get("accept") for t in inflight),
   }
   return {
@@ -3113,6 +3523,10 @@ def state_payload(am: Path, cfg: dict, ttl: float = 3.0) -> dict:
     lease = read_lease(am, item["id"]) or {}
     lease_agent = str(lease.get("agent") or item.get("owner") or "")
     lease_session = str(lease.get("session") or "")
+    expired = bool(lease and not lease.get("live") and item.get("status") in ("open", "claimed", "blocked"))
+    activity = None
+    if expired:
+      activity = "unobserved" if lease.get("last_seen_min") is None else "silent" if lease.get("idle") else "recent"
     tjournal = journal_by_task.get(str(item.get("id") or ""), {})
     tasks.append({
       "id": item.get("id"),
@@ -3123,7 +3537,8 @@ def state_payload(am: Path, cfg: dict, ttl: float = 3.0) -> dict:
       "session_short": short_session(lease_agent, lease_session) if lease_session else "",
       "lease_min": lease.get("remaining_min"),
       "lease_live": bool(lease.get("live")),
-      "lease_expired": bool(lease and not lease.get("live") and item.get("status") in ("open", "claimed", "blocked")),
+      "lease_expired": expired,
+      "expired_lease_activity": activity,
       "quiet": lease.get("last_seen_min"),
       "idle": bool(lease.get("idle")),
       "created": str(item.get("created") or ""),
@@ -3147,12 +3562,14 @@ def state_payload(am: Path, cfg: dict, ttl: float = 3.0) -> dict:
   # pull the next-oldest into view, which read as a bug because it was one.
   window_days = float(cfg.get("dashboard_days") or 30)
   scanned = recent_sessions(am, window_days, 400, include_hidden=True)
+  agy_aliases = dashboard_antigravity_aliases(scanned)
   sessions = []
   for row in [r for r in scanned if r["short"] not in suppressed]:
     wf = row.get("workflow") or {}
     sessions.append({
       "short": row["short"], "agent": row["agent"], "quiet": row["quiet"],
-      "delegate_session_ids": dashboard_session_ids(row),
+      "delegate_session_ids": dashboard_session_ids(row) + (agy_aliases.get(row["session"], [])
+                               if row["agent"] == "antigravity" else []),
       "title": scrub_secrets(str(row.get("title") or "")),
       "intent": scrub_secrets(str(row.get("intent") or "")),
       "asked": scrub_secrets(str(row.get("asked") or "")),
@@ -3168,7 +3585,8 @@ def state_payload(am: Path, cfg: dict, ttl: float = 3.0) -> dict:
   for row in [r for r in scanned if r["short"] in suppressed]:
     hidden_rows.append({
       "short": row["short"], "agent": row["agent"], "quiet": row["quiet"],
-      "delegate_session_ids": dashboard_session_ids(row),
+      "delegate_session_ids": dashboard_session_ids(row) + (agy_aliases.get(row["session"], [])
+                               if row["agent"] == "antigravity" else []),
       "title": scrub_secrets(str(row.get("title") or "")),
       "why": scrub_secrets(str((suppressed[row["short"]] or {}).get("why", ""))),
     })
@@ -3377,6 +3795,7 @@ DASHBOARD_HTML = r"""<!doctype html>
              font-size:12px;flex-wrap:wrap}
   .alert-row.bad{border-color:var(--bad-bd);background:var(--bad-bg);color:var(--bad-fg)}
   .alert-row.ok{border-color:var(--ok-bd);background:var(--ok-bg);color:var(--ok-fg)}
+  .alert-row.recent{border-color:var(--acc-bd);background:var(--acc-bg);color:var(--acc-fg)}
   .tail-list{display:flex;flex-direction:column;gap:6px;margin-top:10px}
   .tail-row{display:flex;align-items:baseline;gap:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);
             background:var(--panel2);font-size:12px;min-width:0;flex-wrap:wrap}
@@ -3428,6 +3847,8 @@ DASHBOARD_HTML = r"""<!doctype html>
       background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);font-size:13px}
   .kv dt{color:var(--dim);font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;padding-top:2px}
   .kv dd{margin:0;color:var(--fg);min-width:0;overflow-wrap:anywhere}
+  .analytics-card h3{overflow-wrap:anywhere}
+  .analytics-card .kv{margin:0;padding:0;border:0;box-shadow:none}
   .kv dd.clamp{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
   .kv dd.cmd{font-family:var(--mono);font-size:11.5px;color:var(--acc-fg);background:var(--panel2);
              padding:6px 9px;border-radius:6px;border:1px solid var(--line)}
@@ -3593,8 +4014,9 @@ function parseHash(){
 }
 
 const S = { q:'', sel:parseHash(), showHidden:false, paused:false, data:null, sig:'', closed:new Set(),
-            batch:false, picked:new Set(), delegateFilter:'all', delegateProvider:'', delegateGroup:'grouped',
+            batch:false, picked:new Set(), delegateFilter:'all', delegateProvider:'', delegateHost:'', delegateGroup:'grouped',
             delegateLimit:24, taskFilter:'inflight', taskOwner:'', stateLoading:false, jobsLoading:false };
+const analytics = {open:false, data:null, loading:false, error:false, limit:24};
 const AM_TOKEN = new URLSearchParams(location.search).get('token') || '';
 const apiHeaders = extra => Object.assign({}, AM_TOKEN ? {'X-AM-Token': AM_TOKEN} : {}, extra || {});
 
@@ -3637,6 +4059,11 @@ function matches(r){
 
 function taskNeedsAttention(t){
   return INFLIGHT_TASKS.has(t.status) && (t.status === 'blocked' || Boolean(t.lease_expired) || Boolean(t.idle));
+}
+
+function expiredLeaseLabel(t){
+  return ({"recent":"租约已过期 · 会话近期仍有活动", "silent":"租约已过期 · 会话长时间静默",
+           "unobserved":"租约已过期 · 未观测到会话活动"})[t.expired_lease_activity] || '租约已过期';
 }
 
 function taskMatches(t){
@@ -3847,7 +4274,8 @@ function jobCard(j){
   const state=j.waiting && active?'等待计算':STATUS_NAMES[j.status]||j.status||'状态未知';
   const color=attention?'warn':active?'acc':j.status==='completed'?'ok':'ghost';
   const phase=j.waiting && active?'等待文件或进程 · 等待工具不调用模型':PHASE_NAMES[j.phase]||j.phase||'暂无阶段事件';
-  const review={accepted:'已验收','needs-work':'需返工',blocked:'验收受阻',pending:'待验收'}[j.review]||j.review||'待验收';
+  const review=j.worker_review==='unknown' && j.review!=='pending'?'原验收记录 '+j.review+' · 成果质量未知':
+    ({accepted:'已验收','needs-work':'需返工',blocked:'验收受阻',pending:'待验收'}[j.review]||j.review||'待验收');
   const time=value=>value?new Date(value*1000).toLocaleString('zh-CN',{hour12:false}):'—';
   const kv=(name,value)=>`<dt>${esc(name)}</dt><dd>${esc(value??'—')}</dd>`;
   const netChip=j.network_access===true?chip('acc','联网开启'):(j.network_access===false?chip('ghost','离线沙箱'):'');
@@ -3871,6 +4299,8 @@ function jobCard(j){
       ${chip(j.collected_at?'ok':'ghost',j.collected_at?'结果已读取':'结果未读取')}
       ${j.delivery_status&&j.delivery_status!=='ok'?chip('warn','交付:'+j.delivery_status):''}
       ${j.conversation==='archived'?chip('ghost','对话已归档'):''}</div>
+    ${j.subject_verdict?chip(j.subject_verdict==='passed'?'ok':'warn','被评对象 · '+({passed:'通过','needs-work':'需修改',blocked:'受阻'}[j.subject_verdict])):''}
+    ${j.computation_progress?`<div class="source-note">最近观测进度 ${esc(j.computation_progress.completed)} / ${esc(j.computation_progress.total)} · ${esc(time(j.computation_progress.observed_at))}</div>`:''}
     <div class="job-parent">主会话 ${parent?`<button class="btn ghost" data-jump="${esc(parent.short)}">${esc(cut(parent.title||parent.short,26))} ↗</button>`:
       `<code title="${esc(j.session_id)}">${esc(cut(j.session_id,22))}</code><span>未匹配 am 会话</span>`}
       ${(j.parent_host && j.parent_host!=='claude-code')
@@ -3881,6 +4311,11 @@ function jobCard(j){
     <details class="job-details" data-job="${esc(j.id)}"><summary>任务详情与诊断</summary><dl>
       ${kv('任务 ID',j.id)}${kv('工作项',j.work_item)}${kv('主会话',j.session_id)}
       ${kv('Delegate 版本',j.delegate_version||'未记录')}${kv('创建',time(j.created_at))}${kv('结束',time(j.finished_at))}
+      ${j.route_reason?kv('选模依据',j.route_reason):''}
+      ${kv('原生等待',j.native_wait_seconds==null?'未观测':duration(j.native_wait_seconds)+(j.native_wait_partial?'（部分记录）':''))}
+      ${j.checkpoint_at?kv('等待前检查点',time(j.checkpoint_at)):''}${j.checkpoint_note?kv('续跑说明',j.checkpoint_note):''}
+      ${j.checkpoint_file?kv('已保存阶段产物',j.checkpoint_file):''}
+      ${kv('非缓存用量（含输出）',formatNumber(j.observed_tokens!=null && j.cached_tokens!=null && j.observed_tokens>=j.cached_tokens?j.observed_tokens-j.cached_tokens:null))}
       ${kv('最近事件',j.last_event||j.progress_event)}${kv('事件距今',duration(j.progress_age_seconds))}
       ${kv('worker',j.worker_alive==null?'未观测':j.worker_alive?'存活':'身份已不在')}
       ${kv('后端',j.backend_alive==null?'未观测':j.backend_alive?'存活':'身份已不在')}
@@ -3945,8 +4380,11 @@ function renderAlertsCard(d, ov){
   const jobs = ov.jobs || [];
   const alerts = [];
   for (const t of tasks.filter(taskNeedsAttention).slice(0, 4)) {
-    const why = t.status==='blocked' ? (t.blocked_reason||'任务标记受阻') : (t.lease_expired?'租约已过期，可评估强占接管':`持有人静默 ${dur(t.quiet||0)}`);
-    alerts.push({cls: t.status==='blocked'?'bad':'warn', text:`AM 任务 ${t.id}：${why}`, action:`<button class="btn ghost" data-task-jump="${esc(t.id)}">查看任务 ↗</button>`});
+    const blocked = t.status==='blocked' ? (t.blocked_reason||'任务标记受阻') : '';
+    const lease = t.lease_expired ? expiredLeaseLabel(t) : t.idle ? `持有人静默 ${dur(t.quiet||0)}` : '';
+    alerts.push({cls: blocked?'bad':t.expired_lease_activity==='recent'?'recent':'warn',
+      text:`AM 任务 ${t.id}：${[blocked,lease].filter(Boolean).join('；')}`,
+      action:`<button class="btn ghost" data-task-jump="${esc(t.id)}">查看任务 ↗</button>`});
   }
   for (const j of jobs.filter(jobAttention).slice(0, 4)) {
     const why = (j.warnings&&j.warnings[0]) || j.error || j.review || j.status;
@@ -3964,7 +4402,11 @@ function renderAlertsCard(d, ov){
     ? `<div class="alert-list">${alerts.slice(0,6).map(a=>`<div class="alert-row ${a.cls}"><span>${esc(a.text)}</span>${a.action}</div>`).join('')}</div>`
     : `<div class="alert-row ok"><span>所有在飞任务、租约与 Delegate 子任务运行正常</span></div>`;
   const watch = mon.watch || {};
+  const expiry = mon.task_breakdown?.expired_leases || {};
   const metaHtml = `<div class="job-meta" style="margin-top:12px">
+    ${expiry.recent?chip('acc','过期但近期有活动 '+expiry.recent):''}
+    ${expiry.silent?chip('warn','过期且长时间静默 '+expiry.silent):''}
+    ${expiry.unobserved?chip('warn','过期且未观测到活动 '+expiry.unobserved):''}
     ${chip('ghost','日志事件 '+(mon.events_total ?? 0))}
     ${chip('ghost','转录跟踪 '+(watch.tracked_files ?? 0)+' 文件')}
     ${watch.last_scan?chip('ghost','扫描 '+shortTime(watch.last_scan)):''}
@@ -3998,7 +4440,7 @@ function renderTaskCard(t, full=false){
   const cardCls = t.status==='cancelled'?'is-cancelled':(t.status==='done'?'is-done':(attn?'is-attention':(t.status==='claimed'?'is-claimed':'')));
   const shownSession = t.session_short || (t.session ? cut(t.session, 14) : '');
   const leaseChip = !INFLIGHT_TASKS.has(t.status) ? ''
-    : (t.lease_expired ? chip('bad','租约已过期')
+    : (t.lease_expired ? chip(t.expired_lease_activity==='recent'?'acc':'bad',expiredLeaseLabel(t))
       : (t.lease_min != null ? chip(t.idle?'warn':'ok', `租约剩 ${dur(t.lease_min)}`) : chip('ghost','无租约')));
   const quietChip = t.quiet != null ? chip(t.idle?'warn':'ghost', '静默 '+dur(t.quiet)) : '';
   const decisions = full ? (t.decisions||[]) : (t.decisions||[]).slice(-3);
@@ -4006,7 +4448,7 @@ function renderTaskCard(t, full=false){
   const blockers = t.blockers || [];
   const linkedJobs = jobsForAmTask(t);
   const delSummary = t.delegate?.shown
-    ? `运行 ${t.delegate.running} · 待读取 ${t.delegate.uncollected} · 待验收 ${t.delegate.awaiting_review} · 通过 ${t.delegate.accepted} · 返工 ${t.delegate.needs_work} · 冲突 ${t.delegate.conflicting}`
+    ? `运行 ${t.delegate.running} · 待读取 ${t.delegate.uncollected} · 待验收 ${t.delegate.awaiting_review} · 报告通过 ${t.delegate.accepted} · 成果返工 ${t.delegate.needs_work} · 被评对象待处理 ${t.delegate.subject_open??0} · 冲突 ${t.delegate.conflicting}`
     : '尚未关联delegate交接记录';
   return `<article class="task-card ${cardCls}" data-task-card="${esc(t.id)}">
     <div class="task-head">
@@ -4160,12 +4602,90 @@ function renderTaskDetail(tid){
   drawPane(h);
 }
 
+function delegateTabs(){
+  return `<div class="seg-tabs" aria-label="子任务视图" style="margin-bottom:12px">
+    <button class="btn ${analytics.open?'':'on'}" data-delegate-tab="live" aria-pressed="${!analytics.open}">实时任务</button>
+    <button class="btn ${analytics.open?'on':''}" data-delegate-tab="analytics" aria-pressed="${analytics.open}">最近 7 天</button>
+  </div>`;
+}
+
+async function loadAnalytics(){
+  if(analytics.loading){renderPane();return;}
+  analytics.loading=true;
+  analytics.error=false;
+  renderPane();
+  try{
+    const response=await fetch('/api/delegate/analytics',{cache:'no-store',headers:apiHeaders()});
+    if(!response.ok) throw new Error('analytics unavailable');
+    analytics.data=await response.json();
+  }catch(e){analytics.error=true;}
+  finally{
+    analytics.loading=false;
+    if(S.sel===DELEGATE_VIEW && analytics.open) renderPane();
+  }
+}
+
+function renderDelegateAnalytics(){
+  const data=analytics.data;
+  let h=`<div class="page-head"><div><h1>子任务工作台</h1>
+    <div class="sub">最近 7 天派发的执行及其当前记录</div></div>
+    <button class="btn" data-refresh-analytics ${analytics.loading?'disabled':''}>刷新统计</button></div>`+delegateTabs();
+  if(analytics.loading) h+='<div class="source-note" role="status">正在读取索引…</div>';
+  if(analytics.error) h+=`<div class="job-warning" role="alert">无法读取统计。请重试。${analytics.data?' 下方保留上次成功读取的统计。':''}</div>`;
+  if(!data) {drawPane(h);return;}
+
+  const c=data.coverage, t=data.totals;
+  const date=s=>new Date(s*1000).toLocaleString('zh-CN',{hour12:false});
+  const omitted=c.task_refs_omitted+c.active_refs_omitted+c.job_refs_omitted;
+  const limited=omitted||c.record_errors||c.unplaced_jobs||c.retention_limit_reached||c.index['task-index.json']!=='read';
+  h+=`<div class="source-note">${esc(date(data.window.start))} – ${esc(date(data.window.end))}
+    · 已读父任务 ${c.tasks_read} 项、执行 ${c.jobs_read} 次 · 已知工作项 ${t.work_items} · 窗口内执行 ${t.attempts} 次 · 快照缓存 60 秒</div>
+    <div class="${limited?'job-warning':'source-note'}">范围为保留索引；较早创建的父任务也可贡献近期执行。
+    ${c.index['task-index.json']!=='read'?'父任务索引不可用。':''}
+    ${c.retention_limit_reached?'父任务索引已达保留上限。':''}
+    ${omitted?`略过索引引用 ${omitted} 项。`:''}
+    ${c.record_errors?`读取错误 ${c.record_errors} 项。`:''}
+    ${c.unplaced_jobs?`时间无法归入窗口 ${c.unplaced_jobs} 次。`:''}
+    ${c.tasks_with_history_gaps?`历史有缺口的父任务 ${c.tasks_with_history_gaps} 项。`:''}</div>`;
+
+  const metrics=g=>{
+    const f=g.first_pass, w=g.wall_time, n=g.native_wait, u=g.usage, s=g.subject_verdicts, a=g.accepted_item_cost;
+    return `<dl class="kv">
+      <dt>工作项 / 执行</dt><dd>${g.work_items} 项 / ${g.attempts} 次 · 缺少工作项标识 ${g.unknown_work_item_attempts} 次</dd>
+      <dt>首轮成果验收</dt><dd>通过 ${f.accepted} · 需返工 ${f.needs_work} · 受阻 ${f.blocked} · 待定 ${f.pending} · 未知 ${f.unknown} · 首轮在窗口前 ${f.outside_window} · 仅观测到未启动推理 ${f.no_worker_attempt}</dd>
+      <dt>确认返工</dt><dd>${g.rework} 项 · 基础设施失败 ${g.infrastructure_failures} 次 · 容量失败 ${g.capacity_failures} 次</dd>
+      <dt>被审对象结论</dt><dd>通过 ${s.passed} · 需修改 ${s['needs-work']} · 受阻 ${s.blocked} · 未记录 ${s.unknown}</dd>
+      <dt>已观测 Tokens</dt><dd>缓存 ${formatNumber(u.cached_tokens)} · 未缓存输入 + 缓存写入 + 输出 ${formatNumber(u.noncached_tokens)} · 有记录 ${u.observed} / 未知 ${u.unknown}</dd>
+      <dt>执行经过时间</dt><dd>${duration(w.seconds)} · 有记录 ${w.observed}（含进行中 ${w.active}）· 未知 ${w.unknown}</dd>
+      ${a?`<dt>每个已验收工作项</dt><dd>平均非缓存用量 ${a.measured_usage_items?formatNumber(Math.round(a.noncached_tokens_sum/a.measured_usage_items)):'未知'}（${a.measured_usage_items}/${a.items} 项） · 平均经过时间 ${duration(a.measured_time_items?a.elapsed_seconds_sum/a.measured_time_items:null)}（${a.measured_time_items}/${a.items} 项） · 含跨路由 ${a.cross_route_items} 项</dd>`:''}
+      <dt>原生等待</dt><dd>${duration(n.seconds)} · 完整 ${n.complete} · 正在等 ${n.live} · 部分 ${n.partial} · 未知 ${n.unknown}</dd>
+    </dl>`;
+  };
+  h+=`<section class="mon-card analytics-card"><h3>全窗口合计</h3>${metrics(t)}</section>
+    <details class="job-details" data-panel="analytics-method"><summary>统计口径</summary><div class="source-note">
+    工作项按父任务 ID 和工作项 ID 去重，切换路由时可出现在多组。首轮使用最早派发的当前验收记录，并排除已知未启动推理的失败或取消。确认返工归到窗口内首次明确要求该成果返工的执行组。
+    每个已验收工作项只取窗内历史完整的工作项，计入首派至首个获验收成果执行结束之间的重试，归入交付该成果的路由。人工验收耗时未知。
+    时间为所选执行的全程累计，可有并行；旧版只记录最后一次等待时计入部分测量。Tokens 为记录中的用量。</div></details>`;
+  const groups=data.groups.filter(g=>!S.q||matchQuery([g.parent_host,agentLabel(g.parent_host),g.provider,g.model,g.effort],S.q));
+  h+=`<div class="sec-t">按发起宿主 / 后端 / 模型 / 推理强度分组（${groups.length}）</div>`;
+  h+=groups.length ? `<div class="delegate-grid">${groups.slice(0,analytics.limit).map(g=>`
+    <section class="mon-card analytics-card" data-analytics-group><h3>${esc([g.parent_host?agentLabel(g.parent_host):'未知宿主',
+      g.provider||'未知后端',g.model||'未知模型',g.effort||'未知强度'].join(' / '))}</h3>${metrics(g)}</section>`).join('')}</div>`
+    : '<div class="empty-box">当前范围内没有匹配的执行。</div>';
+  if(groups.length>analytics.limit) h+=`<div class="acts"><button class="btn" data-more-analytics>再显示 ${Math.min(24,groups.length-analytics.limit)} 组</button></div>`;
+  drawPane(h);
+}
+
 function renderDelegates(){
+  if(analytics.open){renderDelegateAnalytics();return;}
   const overview=S.data.delegate_overview||{}, counts=delegateCounts(), all=delegateJobs();
   const filters={all:['全部',counts.shown],active:['活动',counts.active],attention:['需关注',counts.attention],completed:['执行完成',counts.completed]};
   const providers=[...new Set(all.map(j=>j.provider_name).filter(Boolean))].sort();
+  const hosts=[...new Set(all.map(j=>j.parent_host).filter(Boolean))].sort();
+  if(S.delegateHost && !hosts.includes(S.delegateHost)) S.delegateHost='';
   if(S.delegateProvider && !providers.includes(S.delegateProvider)) S.delegateProvider='';
   let jobs=all.filter(j=>S.delegateFilter==='active'?ACTIVE_JOBS.has(j.status):S.delegateFilter==='attention'?jobAttention(j):S.delegateFilter==='completed'?j.status==='completed':true);
+  if(S.delegateHost) jobs=jobs.filter(j=>j.parent_host===S.delegateHost);
   if(S.delegateProvider) jobs=jobs.filter(j=>j.provider_name===S.delegateProvider);
   if(S.q){
     jobs=jobs.filter(j=>matchQuery([
@@ -4178,7 +4698,7 @@ function renderDelegates(){
   const cachePct = counts.tokens ? Math.round(counts.cached * 100 / counts.tokens) : 0;
   let h=`<div class="page-head"><div><div class="eyebrow">DELEGATE · LIVE ACTIVITY</div><h1>子任务工作台</h1>
     <div class="sub">按父任务结构化组织跨模型子任务。执行完成与验收分别记录，实时只读监控。</div></div>${chip('ok','只读 · 零模型调用')}</div>
-    <div class="tiles">${tile(counts.active,'活动任务','live',counts.waiting?`${counts.waiting} 个等待中`:'')}
+    ${delegateTabs()}<div class="tiles">${tile(counts.active,'活动任务','live',counts.waiting?`${counts.waiting} 个等待中`:'')}
       ${tile(counts.attention,'需要关注',counts.attention?'warn':'ok')}
       ${tile(counts.uncollected + counts.awaiting_review,'待读 / 待验收','acc',`待读 ${counts.uncollected} · 待验 ${counts.awaiting_review}`)}
       ${tile(counts.completed,'执行完成','live',`已验收 ${counts.accepted}`)}
@@ -4193,6 +4713,7 @@ function renderDelegates(){
       <div class="seg-tabs">
         <button class="btn ${S.delegateGroup==='grouped'?'on':''}" data-job-group="grouped">按父任务分组</button>
         <button class="btn ${S.delegateGroup==='flat'?'on':''}" data-job-group="flat">时间平铺</button>
+        <select id="delegate-host" aria-label="筛选发起宿主"><option value="">全部宿主</option>${hosts.map(p=>`<option value="${esc(p)}" ${p===S.delegateHost?'selected':''}>${esc(agentLabel(p))}</option>`).join('')}</select>
         <select id="delegate-provider" aria-label="筛选子任务后端"><option value="">全部后端</option>${providers.map(p=>`<option value="${esc(p)}" ${p===S.delegateProvider?'selected':''}>${esc(p)}</option>`).join('')}</select>
       </div></div>
     <div class="source-note">${esc(overview.coverage||'当前索引中的任务')} · 自动刷新约 2.5 秒</div>`;
@@ -4372,6 +4893,15 @@ document.addEventListener('click', e => {
   }
   const jobFilter=e.target.closest('[data-job-filter]');
   if(jobFilter){S.delegateFilter=jobFilter.dataset.jobFilter;S.delegateLimit=24;renderPane();return;}
+  const tab=e.target.closest('[data-delegate-tab]');
+  if(tab){
+    analytics.open=tab.dataset.delegateTab==='analytics';
+    if(analytics.open && (!analytics.data || Date.now()/1000-analytics.data.sampled_at>=60)) loadAnalytics();
+    else renderPane();
+    return;
+  }
+  if(e.target.closest('[data-refresh-analytics]')){loadAnalytics();return;}
+  if(e.target.closest('[data-more-analytics]')){analytics.limit+=24;renderPane();return;}
   const jobGroup=e.target.closest('[data-job-group]');
   if(jobGroup){S.delegateGroup=jobGroup.dataset.jobGroup;renderPane();return;}
   const taskFilter=e.target.closest('[data-task-filter]');
@@ -4442,6 +4972,7 @@ document.addEventListener('keydown', e => {
 document.getElementById('q').addEventListener('input', ev => { S.q = ev.target.value.trim(); renderNav(); if(S.sel===DELEGATE_VIEW||S.sel===TASKS_VIEW||S.sel===null) renderPane(); });
 document.addEventListener('change',ev=>{
   if(ev.target.id==='delegate-provider'){S.delegateProvider=ev.target.value;S.delegateLimit=24;renderPane();}
+  else if(ev.target.id==='delegate-host'){S.delegateHost=ev.target.value;S.delegateLimit=24;renderPane();}
   else if(ev.target.id==='task-owner'){S.taskOwner=ev.target.value;renderPane();}
 });
 document.getElementById('refresh').addEventListener('click',()=>{tick(true);tickDelegate(true);});
@@ -4502,6 +5033,9 @@ def cmd_serve(am: Path, cfg: dict, args: argparse.Namespace) -> int:
       route = urllib.parse.urlsplit(self.path).path
       if route == "/api/delegate":
         body = json.dumps(delegate_overview(cfg), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        kind = "application/json; charset=utf-8"
+      elif route == "/api/delegate/analytics":
+        body = json.dumps(delegate_analytics(cfg), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         kind = "application/json; charset=utf-8"
       elif route == "/api/state":
         with state_lock:
@@ -5378,7 +5912,7 @@ def delegate_summary(am: Path, task_id: str) -> dict:
   for packet in packets:
     for job in packet.get("jobs", []):
       key = (packet["session_id"], job["id"])
-      if key in jobs and any(jobs[key].get(k) != job.get(k) for k in ("status", "review", "collected_at")):
+      if key in jobs and any(jobs[key].get(k) != job.get(k) for k in ("status", "review", "subject_verdict", "collected_at")):
         conflicts.add(key)
       jobs[key] = job
   for key in conflicts:
@@ -5388,7 +5922,8 @@ def delegate_summary(am: Path, task_id: str) -> dict:
     "uncollected": sum(not j.get("collected_at") and j["status"] not in {"queued", "running", "cancelling", "archiving"} for j in jobs.values()),
     "awaiting_review": sum(bool(j.get("collected_at")) and j.get("review") == "pending" for j in jobs.values()),
     "accepted": sum(j.get("review") == "accepted" for j in jobs.values()),
-    "needs_work": sum(j.get("review") in {"needs-work", "blocked"} for j in jobs.values())}
+    "needs_work": sum(j.get("review") in {"needs-work", "blocked"} for j in jobs.values()),
+    "subject_open": sum(j.get("subject_verdict") in ("needs-work", "blocked") for j in jobs.values())}
 
 
 def delegate_brief(am: Path, task_id: str, max_chars: int = 2200) -> str:
@@ -5407,6 +5942,8 @@ def delegate_brief(am: Path, task_id: str, max_chars: int = 2200) -> str:
       extras = []
       if job.get("model"):
         extras.append(str(job["model"]) + ("/" + str(job["effort"]) if job.get("effort") else ""))
+      if job.get("subject_verdict") in ("passed", "needs-work", "blocked"):
+        extras.append("subject=" + job["subject_verdict"])
       if job.get("permissions"):
         extras.append("perms=" + str(job["permissions"]))
       meta = (" (" + ", ".join(extras) + ")") if extras else ""

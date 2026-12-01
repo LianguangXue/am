@@ -1,11 +1,13 @@
 """Read-only local overview independent of am task bindings."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import hashlib
 import time
 
@@ -26,6 +28,20 @@ class OverviewTests(unittest.TestCase):
       self.assertEqual(result['jobs'][0]['session_id'],'parent')
       self.assertNotIn('PRIVATE_',json.dumps(result))
       self.assertEqual(before,path.read_bytes())
+      record.update(cli_session="agy-native-session", subject_verdict="needs-work", review="accepted",
+                    wait_checkpoint={"recorded_at":100,"note":"resume stage 2"},
+                    last_wait_artifact={"file":"stage.manifest","saved_path":"PRIVATE_PATH"},
+                    computation_progress={"status":"reported","completed":2,"total":7,"observed_at":100},
+                    worker_wait_total_seconds=21)
+      path.write_text(json.dumps(record))
+      API["DELEGATE_VIEW_CACHE"].clear()
+      API["DELEGATE_RECORD_CACHE"].clear()
+      overview=API["delegate_overview"]({"delegate_state_dir":d})
+      self.assertEqual(overview["errors"],0)
+      row=overview["jobs"][0]
+      self.assertEqual((row["conversation"],row["subject_verdict"],row["native_wait_seconds"]),("unknown","needs-work",21))
+      self.assertEqual((row["checkpoint_file"],row["computation_progress"]["completed"]),("stage.manifest",2))
+      self.assertNotIn("PRIVATE_",json.dumps(overview))
   def test_bounded_and_corrupt_entries_stay_readable(self):
     with tempfile.TemporaryDirectory() as d:
       root=Path(d);ids=['j'+str(i) for i in range(120)]
@@ -294,18 +310,40 @@ class OverviewTests(unittest.TestCase):
       conn.execute(
         'CREATE TABLE conversation_summaries ('
         'conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, '
-        'parent_conversation_id TEXT, nesting_depth INTEGER, status TEXT, agent_name TEXT)'
+        'parent_conversation_id TEXT, nesting_depth INTEGER, status TEXT, agent_name TEXT, last_modified_time TEXT)'
+      )
+      conn.executemany(
+        'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [(f'old-{i}', '', '[]', '', 0, 'IDLE', '', '2026-01-01') for i in range(2000)],
       )
       conn.execute(
-        'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)',
-        (main_id, 'AGY Feature', json.dumps([root.resolve().as_uri()]), '', 0, 'IDLE', ''),
+        'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        (main_id, 'AGY Feature', json.dumps([root.resolve().as_uri()]), '', 0, 'IDLE', '', '2026-11-21'),
       )
       conn.execute(
-        'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)',
-        (sub_id, '', json.dumps([root.resolve().as_uri()]), main_id, 1, 'IDLE', 'research'),
+        'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        (sub_id, '', json.dumps([root.resolve().as_uri()]), main_id, 1, 'IDLE', 'research', '2026-11-21'),
+      )
+      nested_id = '7069e68b-6340-47c0-9ee7-e09adab80509'
+      conn.execute(
+        'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        (nested_id, '', json.dumps([root.resolve().as_uri()]), sub_id, 2, 'IDLE', 'research', '2026-11-21'),
       )
       conn.commit()
       conn.close()
+
+      delegate_root = Path(d) / 'delegate'
+      delegate_root.mkdir()
+      cfg['delegate_state_dir'] = str(delegate_root)
+      nested_sid = 'antigravity-' + hashlib.sha256(nested_id.encode()).hexdigest()[:32]
+      (delegate_root / 'task-index.json').write_text('["t-nested"]')
+      (delegate_root / 'task-t-nested.json').write_text(json.dumps({
+        'id': 't-nested', 'session_id': nested_sid, 'jobs': ['j-nested'],
+      }))
+      (delegate_root / 'job-j-nested.json').write_text(json.dumps({
+        'id': 'j-nested', 'task_id': 't-nested', 'session_id': nested_sid, 'status': 'completed',
+      }))
+      (delegate_root / f'session-{nested_sid}.json').write_text('{"host_kind":"antigravity"}')
 
       (am / 'leases' / 't-agy.json').write_text(json.dumps({
         'task': 't-agy', 'agent': 'antigravity', 'session': '42892a9b',
@@ -338,11 +376,261 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(mapped, [main_id, 'antigravity-' + hashlib.sha256(main_id.encode()).hexdigest()[:32]])
         payload = API['state_payload'](am, cfg, ttl=0.0)
         self.assertEqual(payload['monitor']['agent_sessions'][0]['agent'], 'antigravity')
+        self.assertEqual(len(payload['sessions']), 1)
+        self.assertIn(nested_sid, payload['sessions'][0]['delegate_session_ids'])
+        child_sid = 'antigravity-' + hashlib.sha256(sub_id.encode()).hexdigest()[:32]
+        self.assertIn(child_sid, payload['sessions'][0]['delegate_session_ids'])
+        self.assertEqual(payload['delegate_overview']['jobs'][0]['session_id'], nested_sid)
         tail = API['load_tail'](am, limit=10)
         self.assertEqual(len(tail), 1)
         self.assertEqual(tail[0]['agent'], 'antigravity')
         self.assertEqual(tail[0]['session'], main_id)
         html = API['dashboard_html']({'project': 'agy-test'})
         self.assertIn('antigravity · 反重力', html)
+
+class AnalyticsTests(unittest.TestCase):
+  def test_seven_day_cohort_and_attribution(self) -> None:
+    stamp = 1_800_000_000
+    cutoff = stamp - 7 * 86400
+    with tempfile.TemporaryDirectory() as d:
+      root = Path(d)
+
+      def write(name: str, value: object) -> None:
+        (root / (name + '.json')).write_text(json.dumps(value))
+
+      def job(task: str, jid: str, item: str, created: int, **fields: object) -> None:
+        write('job-' + jid, {
+          'id': jid, 'task_id': task, 'session_id': 'host-' + task, 'work_item': item,
+          'provider_name': 'codex', 'provider': {'kind': 'codex'}, 'model': 'sol', 'effort': 'high',
+          'status': 'completed', 'created_at': created, 'finished_at': created + 10, **fields,
+        })
+
+      empty = [f'empty-{i}' for i in range(45)]
+      write('task-index', ['old', *empty, 'now', 'legacy'])
+      for tid in empty:
+        write('task-' + tid, {'id': tid, 'session_id': 'host-' + tid, 'jobs': []})
+      write('task-old', {'id': 'old', 'session_id': 'host-old', 'jobs': ['old', 'retry', 'retry-claude']})
+      write('task-now', {'id': 'now', 'session_id': 'host-now', 'jobs': [
+        'infrastructure', 'first-pass', 'subject', 'pending', 'preflight-only',
+      ]})
+      write('task-legacy', {'id': 'legacy', 'session_id': 'host-legacy', 'jobs': ['legacy-review', 'unidentified']})
+      write('task-evicted', {'id': 'evicted', 'session_id': 'host-evicted', 'jobs': ['active-evicted']})
+      write('active', ['pending', 'pending', 'active-evicted'])
+      write('session-host-old', {'host_kind': 'dsh'})
+      write('session-host-now', {'host_kind': 'claude'})
+      write('session-host-legacy', {})
+
+      job('old', 'old', 'shared', cutoff - 1, review='accepted',
+          usage_delta={'inputTokens': 999, 'outputTokens': 3})
+      job('old', 'retry', 'shared', cutoff, review='needs-work', subject_verdict=None,
+          review_gate=True, role={'workspace': 'read-only'}, agent='codex-reviewer',
+          worker_wait_total_seconds=6, worker_wait={'state': 'file_exists', 'elapsed_seconds': 2},
+          usage_delta={'inputTokens': 100, 'cachedInputTokens': 60, 'cacheWriteInputTokens': 5, 'outputTokens': 20})
+      job('old', 'retry-claude', 'shared', stamp - 500, review='needs-work', subject_verdict='passed',
+          provider_name='company', provider={'kind': 'anthropic'}, model='flash', effort='low',
+          usage={'input_tokens': 11, 'cache_read_input_tokens': 3, 'cache_creation_input_tokens': 4, 'output_tokens': 7},
+          worker_wait={'state': 'file_exists', 'elapsed_seconds': 2})
+      job('now', 'infrastructure', 'shared', stamp - 400, status='failed',
+          failure_kind='infrastructure', inference_state='not_started')
+      job('now', 'first-pass', 'shared', stamp - 300, review='accepted',
+          usage={'total': {'inputTokens': 900, 'outputTokens': 5}}, worker_wait_total_seconds=0)
+      job('now', 'subject', 'separate', stamp - 200, review='accepted', subject_verdict='needs-work',
+          usage_delta={'inputTokens': 1, 'cachedInputTokens': 2, 'outputTokens': 3})
+      job('now', 'pending', 'waiting', stamp - 100, status='running', finished_at=None, review='pending',
+          worker_wait_total_seconds=12, worker_wait={'state': 'waiting', 'started_at': stamp - 8})
+      job('now', 'preflight-only', 'capacity', stamp - 90, status='failed',
+          failure_kind='capacity', inference_state='not_started')
+      job('legacy', 'legacy-review', 'review', stamp - 80, review='needs-work', review_gate=True,
+          worker_wait={'state': 'waiting', 'started_at': stamp - 90})
+      job('legacy', 'unidentified', '', stamp - 70)
+      job('evicted', 'active-evicted', 'current', stamp - 20, status='running', finished_at=None,
+          worker_wait={'state': 'waiting', 'started_at': stamp - 4})
+      job('now', 'unindexed', 'unindexed', stamp - 10, review='accepted')
+
+      before = {p.name: p.read_bytes() for p in root.iterdir()}
+      with patch('os.scandir', side_effect=AssertionError('indexed analytics must not scan directories')), \
+           patch('subprocess.Popen', side_effect=AssertionError('analytics must not launch processes')):
+        result = API['_delegate_analytics'](root, stamp)
+      self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
+      self.assertEqual(result['window'], {'start': cutoff, 'end': stamp, 'basis': 'job.created_at',
+                                          'bounds': 'inclusive'})
+      self.assertEqual(result['coverage']['tasks_read'], 49)
+      self.assertEqual(result['coverage']['jobs_read'], 11)
+      self.assertEqual(result['coverage']['record_errors'], 0)
+      self.assertEqual(result['inference_calls'], 0)
+      totals = result['totals']
+      self.assertEqual((totals['work_items'], totals['attempts'], totals['unknown_work_item_attempts']), (7, 10, 1))
+      self.assertEqual(totals['first_pass'],
+                       {'accepted': 2, 'needs_work': 0, 'blocked': 0, 'pending': 2, 'unknown': 1,
+                        'outside_window': 1, 'no_worker_attempt': 1})
+      self.assertEqual((totals['rework'], totals['infrastructure_failures'], totals['capacity_failures']), (1, 1, 1))
+      self.assertEqual(totals['subject_verdicts'], {'passed': 1, 'needs-work': 1, 'blocked': 0, 'unknown': 8})
+      self.assertEqual(totals['usage'], {'cached_tokens': 63, 'noncached_tokens': 82, 'observed': 2, 'unknown': 8})
+      self.assertEqual(totals['wall_time'], {'seconds': 200, 'observed': 10, 'active': 2, 'unknown': 0})
+      self.assertEqual(totals['native_wait'], {'seconds': 32, 'complete': 2, 'live': 1, 'partial': 2, 'unknown': 5})
+      groups = {(g['parent_host'], g['provider'], g['model'], g['effort']): g for g in result['groups']}
+      self.assertEqual(groups['dsh', 'codex', 'sol', 'high']['first_pass']['outside_window'], 1)
+      self.assertEqual(groups['dsh', 'codex', 'sol', 'high']['rework'], 1)
+      self.assertEqual(groups['dsh', 'company', 'flash', 'low']['work_items'], 1)
+      self.assertEqual(groups['dsh', 'company', 'flash', 'low']['rework'], 0)
+      self.assertEqual(groups['dsh', 'company', 'flash', 'low']['job_ids'], ['retry-claude'])
+      self.assertEqual(groups['claude-code', 'codex', 'sol', 'high']['first_pass']['accepted'], 2)
+      self.assertIn('legacy-review', groups['claude-code', 'codex', 'sol', 'high']['job_ids'])
+      self.assertEqual(groups[None, 'codex', 'sol', 'high']['job_ids'], ['active-evicted'])
+      self.assertEqual(groups[None, 'codex', 'sol', 'high']['rework'], 0)
+      json.dumps(result, allow_nan=False)
+
+  def test_history_gaps_and_cache_are_explicit(self) -> None:
+    stamp = 1_800_000_000
+    with tempfile.TemporaryDirectory() as d:
+      root = Path(d)
+      (root / 'task-index.json').write_text('["t","unreadable"]')
+      (root / 'task-t.json').write_text('{"id":"t","session_id":"s","jobs":["not-read","stale","j"]}')
+      (root / 'job-j.json').write_text(json.dumps({
+        'id': 'j', 'task_id': 't', 'session_id': 's', 'status': 'completed',
+        'work_item': 'a', 'created_at': stamp - 10, 'finished_at': stamp - 1, 'review': 'accepted',
+        'worker_wait_total_seconds': 4, 'worker_wait': {'state': 'waiting', 'started_at': stamp - 8},
+      }))
+      (root / 'job-stale.json').write_text(json.dumps({
+        'id': 'stale', 'task_id': 't', 'session_id': 's', 'status': 'completed', 'work_item': 'a',
+      }))
+      limits = API['DELEGATE_ANALYTICS_LIMITS']
+      cfg = {'delegate_state_dir': d}
+      with patch.dict(limits, jobs=2), patch('time.time', return_value=stamp) as clock:
+        result = API['delegate_analytics'](cfg)
+        self.assertEqual(result['coverage']['job_refs_omitted'], 1)
+        self.assertEqual(result['coverage']['record_errors'], 1)
+        self.assertEqual(result['coverage']['unplaced_jobs'], 1)
+        self.assertEqual(result['coverage']['index']['active.json'], 'missing')
+        self.assertEqual(result['totals']['first_pass']['unknown'], 1)
+        self.assertEqual(result['totals']['first_pass']['accepted'], 0)
+        self.assertEqual(result['totals']['native_wait'],
+                         {'seconds': 4, 'complete': 0, 'live': 0, 'partial': 1, 'unknown': 0})
+        (root / 'job-j.json').write_text('corrupt')
+        clock.return_value += 59
+        self.assertIs(API['delegate_analytics'](cfg), result)
+        clock.return_value += 1
+        refreshed = API['delegate_analytics'](cfg)
+        self.assertEqual(refreshed['totals']['attempts'], 0)
+        self.assertEqual(refreshed['coverage']['record_errors'], 2)
+
+  def test_large_parent_ledger_keeps_a_recent_execution_in_weekly_stats(self):
+    with tempfile.TemporaryDirectory() as td:
+      root=Path(td)
+      stamp=time.time()
+      (root/"task-index.json").write_text('["t"]')
+      (root/"active.json").write_text('[]')
+      (root/"task-t.json").write_text(json.dumps({"id":"t","session_id":"s","jobs":["j"],"history":"x"*2_200_000}))
+      (root/"job-j.json").write_text(json.dumps({"id":"j","session_id":"s","task_id":"t","work_item":"recent",
+                                                "status":"completed","created_at":stamp-10,"finished_at":stamp-2}))
+      result=API["_delegate_analytics"](root,stamp)
+      self.assertEqual(result["coverage"]["record_errors"],0)
+      self.assertEqual(result["totals"]["attempts"],1)
+
+  def test_analytics_retains_long_running_active_ref_and_marks_gaps(self):
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      stamp = time.time()
+      refs = ["active", "missing", "infra"]
+      for name, obj in {
+        "task-index": ["t"], "active": ["active"], "task-t": {"id":"t", "session_id":"s", "jobs":refs},
+        "session-s": {"host_kind":"codex"},
+        "job-active": {"id":"active", "session_id":"s", "task_id":"t", "work_item":"live",
+                       "created_at":stamp-200, "status":"running"},
+        "job-infra": {"id":"infra", "session_id":"s", "task_id":"t", "work_item":"retry",
+                      "created_at":stamp-100, "status":"failed", "inference_state":"not_started"},
+      }.items():
+        (root / f"{name}.json").write_text(json.dumps(obj))
+      with patch.dict(API["DELEGATE_ANALYTICS_LIMITS"], jobs_per_task=1):
+        result = API["_delegate_analytics"](root, stamp)
+      self.assertEqual(result["coverage"]["record_errors"], 0)
+      self.assertEqual(result["coverage"]["job_refs_omitted"], 1)
+      self.assertEqual(result["totals"]["wall_time"]["active"], 1)
+      self.assertEqual(result["totals"]["first_pass"]["unknown"], 2)
+
+  def test_chain_cost_counts_retries_until_first_accepted_delivery(self):
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      stamp = time.time()
+      refs = ["infra", "fix", "deliver", "later"]
+      (root/"task-index.json").write_text('["t"]')
+      (root/"active.json").write_text('[]')
+      (root/"session-s.json").write_text('{"host_kind":"dsh"}')
+      (root/"task-t.json").write_text(json.dumps({"id":"t","session_id":"s","jobs":refs}))
+      for i, (jid, effort, review) in enumerate(zip(refs, ("low","low","medium","medium"),
+                                                    ("blocked","needs-work","accepted","accepted"))):
+        row = {"id":jid,"task_id":"t","work_item":"item","session_id":"s","provider_name":"codex",
+               "model":"sol","effort":effort,"status":"completed","review":review,"subject_verdict":None,
+               "created_at":stamp-200+20*i,"finished_at":stamp-195+20*i,
+               "usage_delta":{"inputTokens":60,"cachedInputTokens":50,"outputTokens":5}}
+        if i==0:
+          row.update(status="failed",inference_state="not_started",usage_delta=None)
+        (root/f"job-{jid}.json").write_text(json.dumps(row))
+      cost = API["_delegate_analytics"](root, stamp)["totals"]["accepted_item_cost"]
+      self.assertEqual(cost, {"items":1,"measured_usage_items":1,"measured_time_items":1,
+                              "noncached_tokens_sum":30,"elapsed_seconds_sum":45,"cross_route_items":1})
+
+  def test_http_handler_analytics_is_authenticated_and_get_only(self) -> None:
+    with tempfile.TemporaryDirectory() as d:
+      root = Path(d)
+      (root / 'task-index.json').write_text('[]')
+      args = API['build_parser']().parse_args(['serve', '--token', 'fixture-token'])
+      with patch('http.server.ThreadingHTTPServer') as server, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+        API['cmd_serve'](root, {'delegate_state_dir': d}, args)
+      handler_type = server.call_args.args[1]
+      handler = object.__new__(handler_type)
+      handler.path = '/api/delegate/analytics'
+      handler.headers = {}
+      handler.send_error = Mock()
+      handler.send_response = Mock()
+      handler.send_header = Mock()
+      handler.end_headers = Mock()
+      handler.wfile = BytesIO()
+      handler.do_GET()
+      handler.send_error.assert_called_once_with(401)
+      self.assertEqual(handler.wfile.getvalue(), b'')
+      handler.headers = {'X-AM-Token': 'fixture-token'}
+      handler.do_GET()
+      handler.send_response.assert_called_once_with(200)
+      body = json.loads(handler.wfile.getvalue())
+      self.assertEqual(body['coverage']['index']['task-index.json'], 'read')
+      self.assertEqual(body['totals']['attempts'], 0)
+      self.assertEqual(body['inference_calls'], 0)
+      handler.do_POST()
+      handler.send_error.assert_called_with(404)
+
+  def test_expired_lease_activity_uses_existing_lease_observation(self) -> None:
+    with tempfile.TemporaryDirectory() as d:
+      root = Path(d)
+      am = root / '.agents'
+      for folder in ('tasks', 'leases', 'journal'):
+        (am / folder).mkdir(parents=True, exist_ok=True)
+      stamp = API['now']()
+      for task, minutes in (('recent', 2), ('silent', 35), ('unobserved', None), ('live', 35)):
+        (am / 'tasks' / f'{task}.json').write_text(json.dumps({'id': task, 'status': 'claimed', 'owner': 'codex'}))
+        transcript = root / f'{task}.jsonl'
+        if minutes is not None:
+          transcript.touch()
+          observed = stamp.timestamp() - minutes * 60
+          os.utime(transcript, (observed, observed))
+        (am / 'leases' / f'{task}.json').write_text(json.dumps({
+          'task': task, 'agent': 'codex', 'session_path': str(transcript),
+          'expires': (stamp + API['timedelta'](minutes=5 if task == 'live' else -5)).isoformat(),
+        }))
+      with patch.dict(os.environ, {key: d for key in ('HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME',
+                                                      'DSH_HOME', 'ANTIGRAVITY_APP_DATA_DIR')}), \
+           patch.dict(API['DASHBOARD_CACHE'], scanned=stamp.timestamp()):
+        payload = API['state_payload'](am, {'delegate_state_dir': str(root / 'delegate')}, ttl=0)
+      tasks = {task['id']: task for task in payload['tasks']}
+      for name in ('recent', 'silent', 'unobserved'):
+        self.assertEqual(tasks[name]['expired_lease_activity'], name)
+        self.assertTrue(tasks[name]['lease_expired'])
+        self.assertFalse(tasks[name]['lease_live'])
+      self.assertIsNone(tasks['live']['expired_lease_activity'])
+      self.assertTrue(tasks['live']['lease_live'])
+      self.assertTrue(tasks['live']['idle'])
+      self.assertEqual(payload['monitor']['task_breakdown']['expired_leases'],
+                       {'recent': 1, 'silent': 1, 'unobserved': 1})
+
 
 if __name__=='__main__':unittest.main()

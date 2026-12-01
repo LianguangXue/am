@@ -21,6 +21,8 @@ Version 0.5.2 prunes transcript discovery (skipping subagent sidechains and filt
 Version 0.5.3 refreshes `am serve` with a high-contrast light theme, structured **AM 任务中心** (`/#tasks`, `#task/<id>`) with per-task decision/result logs, task-grouped Delegate monitoring, and read-only quota, lease-health, loop-controller, `am_work`, and live tail activity panels.
 Version 0.5.4 adds Antigravity (`antigravity` · 反重力) session discovery, read-only SQLite `conversation_summaries.db` workspace/title lookup (excluding nested subagents), `transcript.jsonl` tool/prompt tailing, and parent-host linking with `delegate` (`antigravity-<sha256[:32]>`).
 Version 0.5.5 shows the recorded Delegate runtime in job details and exposes the serving AM version in `/api/state`.
+Version 0.5.6 links delegated jobs from nested Antigravity sessions to their top-level conversation and adds a parent-host filter.
+Version 0.6.0 adds an on-demand seven-day Delegate view, observed checkpoint/progress details, separate worker and subject decisions, and activity labels for expired leases.
 
 ```
 $ am brief --for codex
