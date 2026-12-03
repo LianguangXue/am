@@ -12,7 +12,7 @@ import tempfile
 import time
 from typing import Any
 
-_READ_ONLY_ACTIONS = frozenset({"search", "get", "inbox", "stage-check"})
+_READ_ONLY_ACTIONS = frozenset({"search", "get", "discover", "inbox", "stage-check"})
 
 
 def key(value: object) -> str:
@@ -161,6 +161,100 @@ def stage_valid(root: Path, record: dict[str, Any]) -> bool:
   return True
 
 
+HOSTS = ("claude", "codex", "dsh", "antigravity")
+
+
+def versions(root: Path, project: str, refs: Any) -> dict[str, int]:
+  """Resolve explicitly nominated artifact revisions within one project namespace."""
+  if not isinstance(refs, dict) or len(refs) > 8:
+    raise ValueError("artifact_versions must map up to eight artifact IDs to revisions")
+  for ident, revision in refs.items():
+    card = load(root / ("artifact-" + key(ident) + ".json"))
+    if type(revision) is not int or not card or card["project"] != project or card["revision"] != revision:
+      raise ValueError("Artifact project/revision mismatch; use get before consulting")
+  return refs
+
+
+def offer_peer(am: Path, root: Path, index: dict, data: dict) -> dict:
+  sid, project = key(data["session_id"]), key(data["project"])
+  host, native = data.get("host"), data.get("native_session_id")
+  if host not in HOSTS:
+    raise ValueError("Choose a known parent host")
+  if native is not None:
+    if not isinstance(native, str) or not 1 <= len(native) <= 200:
+      raise ValueError("Invalid native session ID")
+    hashed = host + "-" + hashlib.sha256(native.encode()).hexdigest()[:32]
+    if sid != hashed and not (host == "claude" and sid == native):
+      raise ValueError("Native session identity does not match the logical address")
+  subject = data.get("subject")
+  if not isinstance(subject, str) or not 1 <= len(subject.strip()) <= 240:
+    raise ValueError("subject must describe the offered expertise in 1..240 characters")
+  task = data.get("task_id")
+  if task is not None and not (am / "tasks" / (key(task) + ".json")).is_file():
+    raise ValueError("Unknown am task")
+  peers = index.setdefault("peers", {})
+  if native and any(other["host"] == host and other.get("native_session_id") == native and other["session_id"] != sid
+                    for other in peers.values()):
+    raise ValueError("This native conversation already offers a different logical address")
+  if sid not in peers and len(peers) >= 1000:
+    raise ValueError("Peer directory full; withdraw an obsolete offer")
+  now = time.time()
+  card = {"session_id":sid, "host":host, "native_session_id":native, "project":project, "subject":subject.strip(),
+          "task_id":task, "artifact_versions":versions(root, project, data.get("artifact_versions", {})),
+          "last_offered_at":now, "last_activity_at":now, "accepting_questions":True}
+  peers[sid] = card
+  save(root / "index.json", index)
+  return card
+
+
+def enqueue_notice(root: Path, sid: str, ident: str, kind: str) -> None:
+  """Publish the event reference under the work lock before the corresponding request transition."""
+  path = root / ("mail-" + key(sid) + ".json")
+  queue = load(path, [])
+  event = {"id":ident, "kind":kind}
+  if event not in queue:
+    save(path, [*queue, event])
+
+
+def dismiss_notice(root: Path, sid: str, ident: str, kind: str) -> None:
+  """Explicitly reading/answering an event settles its cue across host delivery paths."""
+  path = root / ("mail-" + sid + ".json")
+  queue = load(path, [])
+  event = {"kind":kind, "id":ident}
+  if event in queue:
+    queue.remove(event)
+    if queue:
+      save(path, queue)
+    else:
+      path.unlink()
+
+
+def take_notice(root: Path, sid: str) -> dict:
+  """Claim one ready event per call; leave the addressed record readable after notification."""
+  path = root / ("mail-" + sid + ".json")
+  queue = load(path, [])
+  # All publishers hold this same lock. An event without a committed transition
+  # came from an interrupted publication; a retry re-enqueues it before commit.
+  for n, event in enumerate(queue):
+    r = load(root / ("request-" + key(event["id"]) + ".json"))
+    question = event["kind"] == "question"
+    if (not r or not r.get("consultation") or event["kind"] not in {"question","answer"}
+        or r.get("target_session" if question else "session_id") != sid
+        or r.get("status") != ("queued" if question else "answered")):
+      continue
+    pending = queue[n+1:]
+    if pending:
+      save(path, pending)
+    else:
+      path.unlink()
+    return {"status":"ready", "event_id":event["kind"] + "-" + r["id"], **event,
+            "session_id":sid, "task_id":r["task_id"], "project":r["project"],
+            "next_call":{"name":"delegate_exchange","arguments":{"session_id":sid,"action":"read","payload":{"id":r["id"]}}}}
+  if queue:
+    path.unlink()
+  return {"status":"waiting"}
+
+
 def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
   """Execute one local artifact, mail, watch, or stage protocol action.
 
@@ -175,12 +269,37 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
   Raises:
     ValueError: On invalid arguments, conflicts, or unknown actions.
   """
+  if os.environ.get("DELEGATE_WORKER") and action in {"offer", "withdraw", "consult", "read", "notices"}:
+    raise ValueError("Peer consultation is a parent-session operation")
   root = am / "work"
   root.mkdir(mode=0o700, exist_ok=True)
   lock_mode = fcntl.LOCK_SH if action in _READ_ONLY_ACTIONS else fcntl.LOCK_EX
   with (root / "state.lock").open("a", encoding="utf-8") as lock:
     fcntl.flock(lock, lock_mode)
+    if action == "notices":
+      notice = take_notice(root, key(data["session_id"]))
+      if notice["status"] == "ready":
+        notice["next_call"]["arguments"]["am_root"] = str(am)
+      return notice
+    if action == "read":
+      sid = key(data["session_id"])
+      request = load(root / ("request-" + key(data["id"]) + ".json"))
+      if not request or sid not in {request["session_id"], request["target_session"]}:
+        raise ValueError("Unknown request for this session")
+      if request.get("consultation"):
+        if sid == request["target_session"]:
+          dismiss_notice(root, sid, request["id"], "question")
+        elif request["status"] == "answered":
+          dismiss_notice(root, sid, request["id"], "answer")
+      return request
     index = load(root / "index.json", {"artifacts": [], "requests": [], "watches": []})
+    if action == "offer":
+      return offer_peer(am, root, index, data)
+    if action == "withdraw":
+      sid = key(data["session_id"])
+      index.get("peers", {}).pop(sid, None)
+      save(root / "index.json", index)
+      return {"session_id":sid, "accepting_questions":False}
     if action == "publish":
       ident, project = key(data["id"]), key(data["project"])
       key(data["task_id"])
@@ -206,10 +325,10 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
       save(path, card)
       save(root / "index.json", index)
       return card
-    if action in {"search", "get"}:
+    if action in {"search", "get", "discover"}:
       project = key(data["project"])
       query = str(data.get("query", "")).lower()[:1000]
-      ids = [key(data["id"])] if action == "get" else index["artifacts"]
+      ids = [key(data["id"])] if action == "get" else (index["artifacts"] if query.strip() else [])
       cards = []
       for ident in ids:
         c = load(root / ("artifact-" + ident + ".json"))
@@ -218,7 +337,7 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
           if action == "get" or score:
             cards.append((score, c))
       chosen = sorted(cards, key=lambda pair: (pair[0], pair[1]["created_at"]), reverse=True)[:3]
-      return {
+      result = {
         "artifacts": [
           {**c, "freshness": freshness(c)} if action == "get" else
           {k: c[k] for k in ("id", "project", "revision")} | {
@@ -231,6 +350,33 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
         "inference_calls": 0,
         "scope": "Only nominated evidence/manifests; unchanged is not a new validation",
       }
+      if action == "discover":
+        sid = key(data["session_id"])
+        host = data.get("host")
+        if host is not None and host not in HOSTS:
+          raise ValueError("Unknown host filter")
+        if chosen:
+          best = chosen[0][1]
+          locations = [(name, digest) for name,digest in best["files"].items() if len(name.encode()) <= 512][:3]
+          result["artifacts"][0].update(freshness=freshness(best), session_id=best["session_id"],
+                                       task_id=best["task_id"], files=dict(locations), file_count=len(best["files"]),
+                                       evidence=best["evidence"])
+        authors = {c["session_id"] for _, c in chosen}
+        hits = {c["id"] for _, c in chosen}
+        peers = []
+        for peer in index.get("peers", {}).values():
+          if peer["project"] != project or peer["session_id"] == sid or (host and peer["host"] != host):
+            continue
+          terms = " ".join([peer["subject"], peer.get("task_id") or "", *peer["artifact_versions"]]).lower()
+          authored = bool({peer["session_id"], peer.get("native_session_id")} & authors)
+          score = 2 * int(authored or bool(hits.intersection(peer["artifact_versions"]))) + sum(w in terms for w in query.split())
+          if score or not query.strip():
+            peers.append((score, peer))
+        ranked = sorted(peers, key=lambda pair: (pair[0], pair[1]["last_activity_at"]), reverse=True)
+        result["peers"] = [{**{k:v for k,v in peer.items() if k != "session_id"}, "target_session":peer["session_id"]}
+                           for _, peer in ranked[:5]]
+        result["availability"] = "Last observed consultation activity; registration is opt-in, liveness is unknown"
+      return result
     if action == "configure":
       task = key(data["task_id"])
       if not (am / "tasks" / (task + ".json")).is_file():
@@ -241,14 +387,20 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
       policy.update(enabled=data["enabled"])
       save(root / ("policy-" + task + ".json"), policy)
       return policy
-    if action == "ask":
+    if action in {"ask", "consult"}:
       task = key(data["task_id"])
       sender = key(data["session_id"])
       target = key(data["target_session"])
       question = data.get("question")
       if sender == target or data.get("parent_request") or not isinstance(question, str) or not 1 <= len(question) <= 2000:
         raise ValueError("One bounded question to one other session; forwarding prohibited")
-      signature = json.dumps([task, sender, target, question, data.get("artifact_versions", {})], sort_keys=True)
+      managed = action == "consult"
+      project = key(data["project"]) if managed else None
+      refs = data.get("artifact_versions", {})
+      fields = [task, sender, target, question, refs]
+      if managed:
+        fields += ["consult", project]
+      signature = json.dumps(fields, sort_keys=True)
       ident = hashlib.sha256(signature.encode()).hexdigest()
       path = root / ("request-" + ident + ".json")
       old = load(path)
@@ -257,22 +409,39 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
           index["requests"].append(ident)
           save(root / "index.json", index)
         return old
+      if managed:
+        peer = index.get("peers", {}).get(target)
+        if not peer or peer["project"] != project:
+          raise ValueError("Recipient has no consultation offer in this project; discover again")
+        refs = versions(root, project, refs)
       policy = load(root / ("policy-" + task + ".json"), {})
-      if not policy.get("enabled") or policy.get("used", 0) >= 1:
+      same_reservation = managed and policy.get("reserved_consult") == ident
+      if not policy.get("enabled") or (policy.get("used", 0) >= 1 and not same_reservation):
         raise ValueError("Question budget disabled or exhausted (one per am task)")
-      if len(index["requests"]) >= 1000:
+      if ident not in index["requests"] and len(index["requests"]) >= 1000:
         raise ValueError("Request index limit reached")
-      # Reserve budget before publishing. A crash can consume one slot, never overspend it.
-      policy["used"] = policy.get("used", 0) + 1
-      save(root / ("policy-" + task + ".json"), policy)
+      if not same_reservation:
+        policy["used"] = policy.get("used", 0) + 1
+        if managed:
+          policy["reserved_consult"] = ident
+        save(root / ("policy-" + task + ".json"), policy)
       record = {
         "id": ident, "task_id": task, "session_id": sender, "target_session": target,
         "question": question, "status": "queued", "reply": None, "created_at": time.time(),
         "limits": {"reply_chars": 2000, "forwarding": False, "automatic_execution": False},
       }
-      save(path, record)
-      index["requests"].append(ident)
-      save(root / "index.json", index)
+      if managed:
+        record.update(project=project, artifact_versions=refs, target_host=peer["host"], consultation=True)
+        if sender in index.get("peers", {}):
+          index["peers"][sender]["last_activity_at"] = record["created_at"]
+        enqueue_notice(root, target, ident, "question")
+      if not managed:
+        save(path, record)
+      if ident not in index["requests"]:
+        index["requests"].append(ident)
+        save(root / "index.json", index)
+      if managed:
+        save(path, record)
       return record
     if action in {"inbox", "reply"}:
       session = key(data["session_id"])
@@ -284,6 +453,8 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
       r = load(path)
       if not r or r["target_session"] != session:
         raise ValueError("Request belongs to another recipient")
+      if r.get("consultation") and os.environ.get("DELEGATE_WORKER"):
+        raise ValueError("Peer consultation is a parent-session operation")
       reply = data.get("reply")
       if not isinstance(reply, str) or not 1 <= len(reply) <= 2000:
         raise ValueError("Reply must be 1..2000 characters")
@@ -291,6 +462,12 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
         if r["reply"] != reply:
           raise ValueError("Conflicting duplicate reply")
         return r
+      if r.get("consultation"):
+        dismiss_notice(root, session, ident, "question")
+        if session in index.get("peers", {}):
+          index["peers"][session]["last_activity_at"] = time.time()
+          save(root / "index.json", index)
+        enqueue_notice(root, r["session_id"], ident, "answer")
       r.update(status="answered", reply=reply)
       save(path, r)
       return r

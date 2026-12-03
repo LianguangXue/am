@@ -53,7 +53,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "0.6.1"
+VERSION = "0.7.0"
 
 EVENT_TYPES = ("goal", "task", "claim", "decision", "cmd", "result", "blocker", "next", "done", "note")
 LEASE_DEFAULT_MIN = 45
@@ -5996,6 +5996,11 @@ def delegate_brief(am: Path, task_id: str, max_chars: int = 2200) -> str:
 def cmd_work(am: Path, cfg: dict, args: argparse.Namespace) -> int:
   """Drive the local no-inference collaboration protocol using bounded JSON stdin."""
   import runpy
+  explicit = getattr(args, "root", None)
+  if explicit:
+    requested = Path(explicit).expanduser()
+    if (requested if requested.name == ".agents" else requested / ".agents").resolve() != am:
+      die("Explicit AM work store is unavailable")
   module = runpy.run_path(str(Path(__file__).resolve().with_name("am_work.py")))
   raw = sys.stdin.read(64001)
   if len(raw)>64000:
@@ -6004,13 +6009,15 @@ def cmd_work(am: Path, cfg: dict, args: argparse.Namespace) -> int:
     data=json.loads(raw)
     if not isinstance(data,dict):raise ValueError("JSON object required")
     if not 0 <= args.wait <= 86400:raise ValueError("--wait must be 0..86400 seconds")
-    if args.wait and args.action!='poll':raise ValueError("--wait only supports poll")
+    if args.wait and args.action not in {'poll','notices'}:raise ValueError("--wait supports poll and notices")
     result=module["execute"](am,args.action,data)
     if args.wait:
       deadline=time.monotonic()+args.wait
       while result.get('status')=='waiting' and time.monotonic()<deadline:
-        time.sleep(min(30,max(0,deadline-time.monotonic())))
-        result=module['execute'](am,'poll',data)
+        time.sleep(min(5 if args.action == "notices" else 30,max(0,deadline-time.monotonic())))
+        if args.action == "notices" and not (am / "work" / ("mail-" + module["key"](data["session_id"]) + ".json")).is_file():
+          continue
+        result=module['execute'](am,args.action,data)
     print(json.dumps(result,ensure_ascii=False))
     return 0
   except (OSError,ValueError,KeyError,TypeError) as exc:
@@ -6664,7 +6671,8 @@ def build_parser() -> argparse.ArgumentParser:
   p.set_defaults(func=cmd_hide)
 
   p = sub.add_parser("work", help="local artifacts, bounded questions and completion receipts (no model)")
-  p.add_argument("action", choices=("publish","search","get","configure","ask","inbox","reply","watch","poll","ack","stage","stage-check"))
+  p.add_argument("action", choices=("publish","search","get","configure","ask","inbox","reply","watch","poll","ack","stage","stage-check",
+                                   "offer","withdraw","discover","consult","read","notices"))
   p.add_argument("--wait",type=int,default=0,metavar="SECONDS")
   p.set_defaults(func=cmd_work)
 

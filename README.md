@@ -266,6 +266,14 @@ job/task/session identity must match. Empty am task cards explicitly show that n
 delegate handoff has been linked. Resume remains a user request in the owning host,
 not an action performed by this dashboard.
 
+## Consult an existing parent session (0.7.0)
+
+Sessions can opt into a project directory with `am work offer` and leave it with `withdraw`. An offer contains a logical session address, harness, expertise, and optional AM task and published artifact revisions. `discover` accepts `project`, an optional `query` and `host`; it returns up to three matching artifacts and five offered sessions. It verifies the top artifact's nominated evidence. Other matches can be verified with `get`. The recorded activity time covers consultation protocol actions; a quiet session can still own useful evidence.
+
+`consult` shares the existing one-question-per-AM-task budget with `ask`. Pass your own `session_id` and the directory's exact `target_session`. The target must currently offer consultations in the named project. For example, send `{"task_id":"review","project":"research","session_id":"<own-id>","target_session":"<selected-id>","question":"Which commit produced the replay?","artifact_versions":{"replay":2}}` on stdin. Configure the budget explicitly on the existing AM task first. Repeating the same packet returns the existing request, even after withdrawal. Already queued questions remain answerable.
+
+`am work notices --wait 86400` takes the observing session ID on stdin and returns one question/answer cue or a timeout. Hooks, foreground reads and concurrent waiters share the claim. The notice only identifies the request. Both participants can use `read` with its exact ID for durable recovery, including after a waiter exits before displaying a claimed cue. Use `reply` on the recipient side. Run the waiter through the host's background command facility and re-arm it after a notice if needed. No model runs on queueing, no lease moves, and a closed host stays closed. The store assumes mutually trusted processes under one OS user.
+
 ## Quota-first work protocol (0.4.0)
 
 `am work ACTION` reads one bounded JSON object on stdin. It never invokes an LLM or
@@ -312,3 +320,7 @@ printf '%s\n' '{"project":"execution","query":"frozen replay"}' | am work search
 
 Validate with `python3 -m unittest discover -s tests -p test_work.py -q` in addition
 to the existing smoke suite. Every test uses disposable state and no inference.
+
+## Maintainer workflow
+
+For owner-requested maintenance, the coordinating agent commits each completed, validated change set and pushes the working branch to the project's GitHub remote. Before reporting completion, compare the remote branch's commit ID with the local commit ID. Follow any task-specific branch, pull-request, or local-only instructions.
