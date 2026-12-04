@@ -42,6 +42,20 @@ class OverviewTests(unittest.TestCase):
       self.assertEqual((row["conversation"],row["subject_verdict"],row["native_wait_seconds"]),("unknown","needs-work",21))
       self.assertEqual((row["checkpoint_file"],row["computation_progress"]["completed"]),("stage.manifest",2))
       self.assertNotIn("PRIVATE_",json.dumps(overview))
+  def test_durable_queue_is_active_before_worker_claim(self):
+    with tempfile.TemporaryDirectory() as d:
+      root=Path(d)
+      (root/"task-index.json").write_text('["t"]')
+      (root/"task-t.json").write_text('{"id":"t","session_id":"parent","jobs":["j"]}')
+      (root/"job-j.json").write_text(json.dumps({"id":"j","task_id":"t","session_id":"parent","status":"scheduled",
+        "schedule":{"logical_id":"ltest","attempt":2,"ticket":"PRIVATE_TICKET"}}))
+      result=API["delegate_overview"]({"delegate_state_dir":d})
+      self.assertEqual(result["jobs"][0]["logical_task_id"],"ltest")
+      self.assertEqual(result["jobs"][0]["attempt_number"],2)
+      self.assertNotIn("PRIVATE_TICKET",json.dumps(result))
+      self.assertEqual(result["counts"]["uncollected"],0)
+      self.assertEqual(result["counts"]["scheduled"],1)
+
   def test_bounded_and_corrupt_entries_stay_readable(self):
     with tempfile.TemporaryDirectory() as d:
       root=Path(d);ids=['j'+str(i) for i in range(120)]

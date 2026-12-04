@@ -266,6 +266,8 @@ job/task/session identity must match. Empty am task cards explicitly show that n
 delegate handoff has been linked. Resume remains a user request in the owning host,
 not an action performed by this dashboard.
 
+AM 0.7.1 recognizes durable Delegate attempts waiting for an executor as active scheduled work.
+
 ## Consult an existing parent session (0.7.0)
 
 Sessions can opt into a project directory with `am work offer` and leave it with `withdraw`. An offer contains a logical session address, harness, expertise, and optional AM task and published artifact revisions. `discover` accepts `project`, an optional `query` and `host`; it returns up to three matching artifacts and five offered sessions. It verifies the top artifact's nominated evidence. Other matches can be verified with `get`. The recorded activity time covers consultation protocol actions; a quiet session can still own useful evidence.

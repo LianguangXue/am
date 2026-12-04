@@ -53,7 +53,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 EVENT_TYPES = ("goal", "task", "claim", "decision", "cmd", "result", "blocker", "next", "done", "note")
 LEASE_DEFAULT_MIN = 45
@@ -2464,7 +2464,7 @@ DASHBOARD_CACHE: dict[str, object] = {"at": 0.0, "payload": None, "scanned": 0.0
 DELEGATE_VIEW_CACHE: dict = {}
 DELEGATE_RECORD_CACHE: dict = {}
 DELEGATE_VIEW_LOCK = threading.RLock()
-DELEGATE_ACTIVE = {"queued", "running", "cancelling", "orphaned", "archiving"}
+DELEGATE_ACTIVE = {"scheduled", "queued", "running", "cancelling", "orphaned", "archiving"}
 DELEGATE_ANALYTICS_LOCK = threading.Lock()
 DELEGATE_ANALYTICS_CACHE: dict[str, tuple[float, dict]] = {}
 DELEGATE_ANALYTICS_LIMITS = {"tasks": 1000, "active": 64, "jobs": 3000, "jobs_per_task": 256, "task_bytes": 4_000_000}
@@ -2849,6 +2849,10 @@ def _delegate_overview(cfg: dict) -> dict:
       subject = job.get("subject_verdict")
       row["subject_verdict"] = subject if subject in ("passed", "needs-work", "blocked") else None
       row["worker_review"] = _delegate_worker_review(job)
+      meta = job.get("schedule") if isinstance(job.get("schedule"),dict) else {}
+      row["logical_task_id"] = safe_text(meta.get("logical_id"),100)
+      row["attempt_number"] = meta.get("attempt") if type(meta.get("attempt")) is int else None
+      row["retention_state"] = safe_text(job.get("retention_state"),30)
       row["route_origin"] = _delegate_route_origin(job)
       row["review_round_number"] = _finite_number(job.get("review_round_number"))
       row["review_of"] = job.get("review_of") if valid(job.get("review_of")) else None
@@ -2912,6 +2916,7 @@ def _delegate_overview(cfg: dict) -> dict:
   result["counts"] = {
     "shown": len(jobs_list),
     "active": sum(j.get("status") in DELEGATE_ACTIVE for j in jobs_list),
+    "scheduled": sum(j.get("status")=="scheduled" for j in jobs_list),
     "waiting": sum(j["waiting"] and j.get("status") in DELEGATE_ACTIVE for j in jobs_list),
     "attention": sum(j.get("status") in {"failed", "timed_out", "orphaned"}
                      or j.get("review") in {"needs-work", "blocked"} or bool(j["warnings"]) for j in jobs_list),
@@ -4018,10 +4023,10 @@ const matchQuery = (fields, raw) => {
 };
 const DELEGATE_VIEW = '__delegate__';
 const TASKS_VIEW = '__tasks__';
-const ACTIVE_JOBS = new Set(['queued','running','cancelling','orphaned','archiving']);
+const ACTIVE_JOBS = new Set(['scheduled','queued','running','cancelling','orphaned','archiving']);
 const INFLIGHT_TASKS = new Set(['open','claimed','blocked']);
 const TASK_STATUS_NAMES = {open:'待认领',claimed:'进行中',blocked:'受阻',done:'已完成',cancelled:'已取消'};
-const STATUS_NAMES = {queued:'排队中',running:'执行中',cancelling:'取消中',orphaned:'待检查',archiving:'归档中',completed:'执行完成',failed:'失败',timed_out:'超时',cancelled:'已取消'};
+const STATUS_NAMES = {scheduled:'等待调度',queued:'排队中',running:'执行中',cancelling:'取消中',orphaned:'待检查',archiving:'归档中',completed:'执行完成',failed:'失败',timed_out:'超时',cancelled:'已取消'};
 const PHASE_NAMES = {'runtime-preflight':'检查运行版本','preparing-worktree':'准备工作树','workspace-ready':'工作区就绪',initializing:'连接模型','thread/start':'建立对话','thread/resume':'恢复对话','turn/start':'提交模型任务',executing:'执行任务'};
 const duration = seconds => seconds == null ? '未知' : seconds < 60 ? Math.floor(seconds)+'秒' : seconds < 3600 ? Math.floor(seconds/60)+'分'+Math.floor(seconds%60)+'秒' : Math.floor(seconds/3600)+'时'+Math.floor(seconds%3600/60)+'分';
 const formatNumber = n => n == null ? '未提供' : Number(n).toLocaleString('zh-CN');
@@ -4338,7 +4343,7 @@ function jobCard(j){
     ${(j.warnings||[]).map(w=>`<div class="job-warning">${esc(w)}</div>`).join('')}
     ${j.error?`<div class="job-error">${j.failure_kind==='infrastructure'?'基础设施：':''}${esc(j.error)}</div>`:''}
     <details class="job-details" data-job="${esc(j.id)}"><summary>任务详情与诊断</summary><dl>
-      ${kv('任务 ID',j.id)}${kv('工作项',j.work_item)}${kv('主会话',j.session_id)}
+      ${kv('任务 ID',j.id)}${j.logical_task_id?kv('逻辑任务',j.logical_task_id):''}${j.attempt_number?kv('执行次数',j.attempt_number):''}${j.retention_state?kv('保留状态',j.retention_state):''}${kv('工作项',j.work_item)}${kv('主会话',j.session_id)}
       ${kv('Delegate 版本',j.delegate_version||'未记录')}${kv('创建',time(j.created_at))}${kv('结束',time(j.finished_at))}
       ${kv('派发方式',ROUTE_LABELS[j.route_origin]||'未记录')}${j.route_reason?kv('选模依据',j.route_reason):''}
       ${j.review_round_number?kv('复审轮次',j.review_round_number):''}${j.review_of?kv('复审来源',j.review_of):''}
@@ -5949,8 +5954,8 @@ def delegate_summary(am: Path, task_id: str) -> dict:
   for key in conflicts:
     jobs[key] = {"status": "conflicting", "review": "pending"}
   return {"shown": len(jobs), "conflicting": len(conflicts), "omitted": sum(p.get("jobs_omitted", 0) for p in packets),
-    "running": sum(j["status"] in {"queued", "running", "cancelling", "archiving"} for j in jobs.values()),
-    "uncollected": sum(not j.get("collected_at") and j["status"] not in {"queued", "running", "cancelling", "archiving"} for j in jobs.values()),
+    "running": sum(j["status"] in {"scheduled", "queued", "running", "cancelling", "archiving"} for j in jobs.values()),
+    "uncollected": sum(not j.get("collected_at") and j["status"] not in {"scheduled", "queued", "running", "cancelling", "archiving"} for j in jobs.values()),
     "awaiting_review": sum(bool(j.get("collected_at")) and j.get("review") == "pending" for j in jobs.values()),
     "accepted": sum(j.get("review") == "accepted" for j in jobs.values()),
     "needs_work": sum(j.get("review") in {"needs-work", "blocked"} for j in jobs.values()),
