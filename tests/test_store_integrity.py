@@ -47,6 +47,20 @@ class StoreIntegrityTests(unittest.TestCase):
         self.assertEqual(path.read_text(),raw)
         self.assertEqual(AM.load_json(self.root/'tasks/t.json',{}),task)
 
+  def test_expired_recent_owner_requires_explicit_takeover(self) -> None:
+    AM.save_json(self.root/'tasks/t.json',{'id':'t','status':'claimed','owner':'claude-code'})
+    path=self.root/'leases/t.json'
+    lease={'agent':'claude-code','session':'previous','session_path':str(self.root/'transcript'),
+           'expires':(AM.now()-AM.timedelta(minutes=2)).isoformat()}
+    AM.save_json(path,lease)
+    with patch.object(AM,'transcript_mtime',return_value=AM.now().timestamp()):
+      with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+        AM.cmd_claim(self.root,self.cfg,self.args)
+      self.assertEqual(AM.load_json(path,{}),lease)
+      self.args.force=True
+      with contextlib.redirect_stdout(io.StringIO()):
+        self.assertEqual(AM.cmd_claim(self.root,self.cfg,self.args),0)
+
   def test_lease_io_errors_do_not_look_like_an_unowned_task(self) -> None:
     AM.save_json(self.root/'tasks/t.json',{'id':'t','status':'claimed','owner':'claude-code'})
     original=Path.open
@@ -56,6 +70,18 @@ class StoreIntegrityTests(unittest.TestCase):
     with patch.object(Path,'open',unreadable):
       with self.assertRaises(OSError):AM.cmd_claim(self.root,self.cfg,self.args)
     self.assertEqual(AM.load_json(self.root/'tasks/t.json',{})['owner'],'claude-code')
+
+  def test_dashboard_only_lists_known_unread_answers_without_bodies(self) -> None:
+    work=self.root/'work'
+    work.mkdir()
+    records={'unread':{'answered_at':1},'seen':{'answered_at':1,'answer_read_at':2},'legacy':{}}
+    AM.save_json(work/'index.json',{'requests':list(records)})
+    for rid,marks in records.items():
+      AM.save_json(work/f'request-{rid}.json',dict(id=rid,session_id='caller',consultation=True,
+        status='answered',reply='private answer',**marks))
+    state=AM._work_protocol_summary(self.root)
+    self.assertEqual(state['unread_replies'],[{'id':'unread','session_id':'caller'}])
+    self.assertNotIn('private answer',json.dumps(state))
 
   def test_dashboard_lease_reads_still_tolerate_corruption(self) -> None:
     (self.root/'leases/t.json').write_text('{broken')

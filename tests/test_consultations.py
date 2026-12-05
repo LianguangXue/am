@@ -99,3 +99,60 @@ class PeerTests(unittest.TestCase):
     self.run_work("reply",id=r["id"],session_id=a["target_session"],reply="yes")
     self.assertEqual(self.run_work("read",id=r["id"],session_id=a["session_id"])["status"],"answered")
     self.assertEqual(self.run_work("notices",session_id=a["session_id"])["status"],"waiting")
+
+  def test_lost_notice_retries_same_id_until_addressed_read(self):
+    a = self.prepare()
+    target, sender = a["target_session"], a["session_id"]
+    rid = self.run_work("consult", **a)["id"]
+    with patch.object(fixtures.work.time, "time", return_value=1000):
+      event = self.run_work("notices", session_id=target)
+      self.assertEqual(event["kind"], "question")
+      self.assertEqual(self.run_work("notices", session_id=target)["status"], "waiting")
+    with patch.object(fixtures.work.time, "time", return_value=1001 + fixtures.work.NOTICE_RETRY_SECONDS):
+      self.assertEqual(self.run_work("notices", session_id=target), event)
+      self.run_work("read", session_id=target, id=rid)
+      r = self.run_work("reply", session_id=target, id=rid, reply="available")
+      self.assertIn("answered_at", r)
+      self.assertNotIn("answer_read_at", r)
+      self.assertEqual(self.run_work("notices", session_id=sender)["kind"], "answer")
+      self.assertNotIn("answer_read_at", self.run_work("read", session_id=target, id=rid))
+      settled = self.run_work("read", session_id=sender, id=rid)
+    with patch.object(fixtures.work.time, "time", return_value=9999):
+      self.assertEqual(self.run_work("read", session_id=sender, id=rid)["answer_read_at"], settled["answer_read_at"])
+      self.assertEqual(self.run_work("notices", session_id=sender)["status"], "waiting")
+      self.assertEqual(self.run_work("notices", session_id=target)["status"], "waiting")
+
+  def test_busy_hook_leaves_unclaimed_cue_for_reconnected_parent(self):
+    import fcntl
+    a = self.prepare()
+    rid = self.run_work("consult", **a)["id"]
+    target = a["target_session"]
+    with (self.root / "work/state.lock").open("r+") as lock:
+      fcntl.flock(lock, fcntl.LOCK_EX)
+      self.assertEqual(fixtures.work.try_parent_notice(self.root, target), {"status":"waiting"})
+    self.assertEqual(fixtures.work.try_parent_notice(self.root, target)["id"], rid)
+    self.assertEqual(self.run_work("notices", session_id=target)["status"], "waiting")
+
+  def test_explicit_ack_survives_lost_read_response_and_lost_ack_receipt(self):
+    a = self.prepare()
+    target, sender = a["target_session"], a["session_id"]
+    rid = self.run_work("consult", **a)["id"]
+    self.run_work("reply", session_id=target, id=rid, reply="ready")
+    with patch.object(fixtures.work.time, "time", return_value=1000):
+      first = self.run_work("notices", session_id=sender)
+      lost = self.run_work("read", id=rid, session_id=sender, explicit_ack=True)
+      self.assertEqual(lost["ack_kind"], "answer")
+      self.assertNotIn("answer_read_at", lost)
+    with patch.object(fixtures.work.time, "time", return_value=1301):
+      self.assertEqual(self.run_work("notices", session_id=sender), first)
+      second = self.run_work("read", id=rid, session_id=sender, explicit_ack=True)
+      self.assertEqual(second["reply"], "ready")
+      with self.assertRaisesRegex(ValueError, "Unknown notification"):
+        self.run_work("notice-ack", id=rid, session_id=target, kind="answer")
+      with self.assertRaisesRegex(ValueError, "Unknown request"):
+        self.run_work("notice-ack", id=rid, session_id="other", kind="answer")
+      ack = self.run_work("notice-ack", id=rid, session_id=sender, kind="answer")
+    with patch.object(fixtures.work.time, "time", return_value=2000):
+      self.assertEqual(self.run_work("notice-ack", id=rid, session_id=sender, kind="answer"), ack)
+      self.assertEqual(self.run_work("read", id=rid, session_id=sender, explicit_ack=True)["answer_read_at"], 1301)
+      self.assertEqual(self.run_work("notices", session_id=sender), {"status":"waiting"})

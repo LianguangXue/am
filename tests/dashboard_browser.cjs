@@ -24,12 +24,12 @@ const common={effort:'high',created_at:now-120,elapsed_seconds:120,heartbeat_age
 let jobs=[{...common,id:'j_live',task_id:'t',session_id:sid,label:'核对回放与冻结样本',work_item:'replay-check',agent:'codex-reviewer',provider_name:'codex',model:'gpt-6-astra',status:'running',waiting:true,
  computation_progress:{completed:2,total:7,observed_at:now}, checkpoint_at:now,checkpoint_file:'stage.manifest',checkpoint_note:'resume stage 2',native_wait_seconds:84,route_origin:"cross_backend_plan",review_round_number:2,review_of:"prior-review-id"},
  {...common,id:'j_failed',task_id:'t2',session_id:agyLogical,parent_host:'antigravity',label:'工作区准备失败',agent:'codex-builder',provider_name:'codex',model:'gpt-6.1-sol',status:'failed',waiting:false,error:'<img src=x onerror="window.pwned=1"> timeout',failure_kind:'infrastructure'},
- {...common,id:'j_complete',task_id:'t',session_id:sid,label:'整理研究结果',agent:'deepseek-docs',provider_name:'deepseek-company',model:'deepseek',status:'completed',waiting:false,review:'accepted',collected_at:now,conversation:'archived'},
+ {...common,id:'j_complete',task_id:'t',session_id:sid,label:'整理研究结果',agent:'deepseek-docs',provider_name:'deepseek-company',model:'deepseek',status:'completed',waiting:false,review:'pending',collected_at:now,conversation:'archived'},
  {...common,id:'j_native',task_id:'t3',session_id:logical,label:'原生宿主子任务',agent:'claude-explorer',provider_name:'claude',model:'sonnet',status:'cancelled',waiting:false}];
 const overview=()=>({jobs:JSON.parse(JSON.stringify(jobs)),sampled_at:Date.now()/1000,errors:0,source:'/fixture/delegate',coverage:'活动索引 + 有界历史；只读'});
 const leaseTasks=['recent','silent','unobserved'].map((activity,i)=>({id:activity,title:'租约夹具 '+activity,
  status:'claimed',owner:'codex',lease_expired:true,expired_lease_activity:activity,quiet:[2,40,null][i],idle:i===1}));
-const state={project:'fixture',store:'/fixture/.agents',generated:new Date().toISOString(),tasks:leaseTasks,sessions,hidden:[],active:['aaaaaaaa'],counts:{active:1,tasks_open:0,sessions:2},window_days:30,delegate_overview:overview()};
+const state={project:'fixture',store:'/fixture/.agents',generated:new Date().toISOString(),tasks:leaseTasks,monitor:{work_protocol:{unread_replies:[{id:'req_ui',session_id:sid}]}},sessions,hidden:[],active:['aaaaaaaa'],counts:{active:1,tasks_open:0,sessions:2},window_days:30,delegate_overview:overview()};
 const group={parent_host:'antigravity',provider:'codex',model:'gpt-6-sol',effort:'high',
  attempts:3,work_items:2,unknown_work_item_attempts:0,rework:1,infrastructure_failures:0,capacity_failures:0,
  route_origin:{cross_backend_plan:2,role_auto:0,fixed_pair:1,unknown:0},
@@ -94,6 +94,19 @@ const analytics={sampled_at:now,window:{start:now-7*86400,end:now},totals:group,
  for(const text of ['会话近期仍有活动','会话长时间静默','未观测到会话活动']){
   assert(await page.locator('.alert-row').getByText(text,{exact:false}).count());
  }
+ const todo=page.locator('section.mon-card').filter({hasText:'主会话待办'});
+ assert.equal(await todo.locator('[data-task-jump="recent"]').count(),0);
+ assert.equal(await todo.locator('[data-task-jump="silent"]').count(),1);
+ assert.equal(await todo.locator('[data-copy]').count(),1);
+ assert.equal(JSON.parse(await todo.locator('[data-copy]').getAttribute('data-copy')).arguments.payload.id,'req_ui');
+ await todo.locator('[data-open-job="j_complete"]').click();
+ assert(page.url().endsWith('#delegate/j_complete'));
+ const drill=page.locator('details[data-job="j_complete"]');
+ assert(await drill.evaluate(e=>e.open));
+ await drill.locator('summary').click();
+ jobs[2].label='变更后的任务名称';
+ await page.waitForFunction(()=>document.querySelector('[data-job-card="j_complete"]')?.textContent.includes('变更后的任务名称'),null,{timeout:8000});
+ assert.equal(await drill.evaluate(e=>e.open),false);
  await page.locator('.delegate-entry').click();
  assert.equal(await page.locator('h1').innerText(),'子任务工作台');
  await page.selectOption('#delegate-host','antigravity');

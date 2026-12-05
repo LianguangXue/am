@@ -10,6 +10,8 @@ finished.
 No daemon, no database, no API keys. The core is a stdlib-only Python CLI plus a directory; the optional work protocol
 ships in the adjacent `bin/am_work.py` module.
 
+Version 0.8.0 adds a parent action list with job details, unread consultation references and lease checks. [Dashboard guide](docs/DASHBOARD.zh-CN.md)
+
 The 0.5 dashboard includes a dedicated **Delegate 子任务** workspace (`/#delegate`):
 live status/phase, model and effort, heartbeat, observed tokens, errors and exact
 parent-session links. Filter by activity, attention, provider or search text. It reads

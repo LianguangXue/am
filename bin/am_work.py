@@ -12,6 +12,8 @@ import tempfile
 import time
 from typing import Any
 
+NOTICE_RETRY_SECONDS = 300
+
 _READ_ONLY_ACTIONS = frozenset({"search", "get", "discover", "inbox", "stage-check"})
 
 
@@ -212,7 +214,7 @@ def enqueue_notice(root: Path, sid: str, ident: str, kind: str) -> None:
   path = root / ("mail-" + key(sid) + ".json")
   queue = load(path, [])
   event = {"id":ident, "kind":kind}
-  if event not in queue:
+  if not any(row["id"] == ident and row["kind"] == kind for row in queue):
     save(path, [*queue, event])
 
 
@@ -220,39 +222,60 @@ def dismiss_notice(root: Path, sid: str, ident: str, kind: str) -> None:
   """Explicitly reading/answering an event settles its cue across host delivery paths."""
   path = root / ("mail-" + sid + ".json")
   queue = load(path, [])
-  event = {"kind":kind, "id":ident}
-  if event in queue:
-    queue.remove(event)
-    if queue:
-      save(path, queue)
+  pending = [r for r in queue if (r["id"], r["kind"]) != (ident, kind)]
+  if len(pending) != len(queue):
+    if pending:
+      save(path, pending)
     else:
       path.unlink()
 
 
 def take_notice(root: Path, sid: str) -> dict:
-  """Claim one ready event per call; leave the addressed record readable after notification."""
+  """Lease one ready cue. Only its addressed read/reply settles delivery."""
   path = root / ("mail-" + sid + ".json")
   queue = load(path, [])
-  # All publishers hold this same lock. An event without a committed transition
-  # came from an interrupted publication; a retry re-enqueues it before commit.
-  for n, event in enumerate(queue):
+  now = time.time()
+  stale = set()
+  for index, event in enumerate(queue):
+    retry_at = event.get("retry_at", 0)
+    if now < retry_at <= now + NOTICE_RETRY_SECONDS:
+      continue
     r = load(root / ("request-" + key(event["id"]) + ".json"))
     question = event["kind"] == "question"
     if (not r or not r.get("consultation") or event["kind"] not in {"question","answer"}
         or r.get("target_session" if question else "session_id") != sid
-        or r.get("status") != ("queued" if question else "answered")):
+        or r.get("status") != ("queued" if question else "answered")
+        or r.get("question_read_at" if question else "answer_read_at")):
+      stale.add(index)
       continue
-    pending = queue[n+1:]
-    if pending:
-      save(path, pending)
-    else:
-      path.unlink()
-    return {"status":"ready", "event_id":event["kind"] + "-" + r["id"], **event,
+    event["retry_at"] = now + NOTICE_RETRY_SECONDS
+    save(path, [row for i, row in enumerate(queue) if i not in stale])
+    return {"status":"ready", "event_id":event["kind"] + "-" + r["id"], "id":r["id"], "kind":event["kind"],
             "session_id":sid, "task_id":r["task_id"], "project":r["project"],
             "next_call":{"name":"delegate_exchange","arguments":{"session_id":sid,"action":"read","payload":{"id":r["id"]}}}}
-  if queue:
-    path.unlink()
+  if stale:
+    keep = [row for i, row in enumerate(queue) if i not in stale]
+    if keep:
+      save(path, keep)
+    else:
+      path.unlink()
   return {"status":"waiting"}
+
+
+def try_parent_notice(am: Path, sid: str) -> dict:
+  """Fast parent hook entry point. A busy AM writer leaves the cue for the next safe point."""
+  if os.environ.get("DELEGATE_WORKER"):
+    raise ValueError("Peer consultation is a parent-session operation")
+  root = am / "work"
+  with (root / "state.lock").open("r+") as lock:
+    try:
+      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+      return {"status":"waiting"}
+    notice = take_notice(root, key(sid))
+    if notice["status"] == "ready":
+      notice["next_call"]["arguments"]["am_root"] = str(am)
+    return notice
 
 
 def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -269,7 +292,7 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
   Raises:
     ValueError: On invalid arguments, conflicts, or unknown actions.
   """
-  if os.environ.get("DELEGATE_WORKER") and action in {"offer", "withdraw", "consult", "read", "notices"}:
+  if os.environ.get("DELEGATE_WORKER") and action in {"offer", "withdraw", "consult", "read", "notice-ack", "notices"}:
     raise ValueError("Peer consultation is a parent-session operation")
   root = am / "work"
   root.mkdir(mode=0o700, exist_ok=True)
@@ -281,16 +304,30 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
       if notice["status"] == "ready":
         notice["next_call"]["arguments"]["am_root"] = str(am)
       return notice
-    if action == "read":
+    if action in {"read", "notice-ack"}:
       sid = key(data["session_id"])
-      request = load(root / ("request-" + key(data["id"]) + ".json"))
+      path = root / ("request-" + key(data["id"]) + ".json")
+      request = load(path)
       if not request or sid not in {request["session_id"], request["target_session"]}:
         raise ValueError("Unknown request for this session")
-      if request.get("consultation"):
-        if sid == request["target_session"]:
-          dismiss_notice(root, sid, request["id"], "question")
-        elif request["status"] == "answered":
-          dismiss_notice(root, sid, request["id"], "answer")
+      target = sid == request["target_session"]
+      kind = "question" if target else "answer"
+      addressed = request.get("consultation") and (target or request["status"] == "answered")
+      if action == "notice-ack" and (not addressed or data.get("kind") != kind):
+        raise ValueError("Unknown notification for this session")
+      if addressed:
+        read_field = kind + "_read_at"
+        if action == "read" and data.get("explicit_ack") is True:
+          if not request.get(read_field) and (not target or request["status"] == "queued"):
+            return {**request, "ack_kind":kind}
+        else:
+          # Legacy readers settle on read. New callers acknowledge after receiving the response.
+          if not request.get(read_field):
+            request[read_field] = time.time()
+            save(path, request)
+          dismiss_notice(root, sid, request["id"], kind)
+      if action == "notice-ack":
+        return {"id":request["id"], "kind":kind, "acknowledged":True}
       return request
     index = load(root / "index.json", {"artifacts": [], "requests": [], "watches": []})
     if action == "offer":
@@ -463,13 +500,14 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
           raise ValueError("Conflicting duplicate reply")
         return r
       if r.get("consultation"):
-        dismiss_notice(root, session, ident, "question")
         if session in index.get("peers", {}):
           index["peers"][session]["last_activity_at"] = time.time()
           save(root / "index.json", index)
         enqueue_notice(root, r["session_id"], ident, "answer")
-      r.update(status="answered", reply=reply)
+      r.update(status="answered", reply=reply, answered_at=time.time())
       save(path, r)
+      if r.get("consultation"):
+        dismiss_notice(root, session, ident, "question")
       return r
     if action == "watch":
       ident = key(data["id"])
@@ -552,3 +590,13 @@ def execute(am: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
         "scope": "Recorded evidence only; not proof a remote side effect did not occur",
       }
     raise ValueError("Unknown work action")
+
+if __name__ == "__main__":
+  # Isolated fast path used by Delegate hooks; CLI request/response stays coordinate-only.
+  import sys
+  if len(sys.argv) != 4 or sys.argv[1] != "--parent-notice":
+    sys.exit("usage: am_work.py --parent-notice STORE SESSION_ID")
+  store = Path(sys.argv[2])
+  if not (store / "config.json").is_file():
+    sys.exit("AM store unavailable")
+  print(json.dumps(try_parent_notice(store, sys.argv[3])))

@@ -14,6 +14,28 @@ import time
 API=runpy.run_path(str(Path(__file__).resolve().parents[1]/'bin/am'))
 
 class OverviewTests(unittest.TestCase):
+  def test_wait_observations_and_prejob_rejections_have_separate_coverage(self):
+    with tempfile.TemporaryDirectory() as d:
+      root = Path(d)
+      now = time.time()
+      (root/"task-index.json").write_text('["t"]')
+      (root/"task-t.json").write_text('{"id":"t","session_id":"s","jobs":["j","legacy"]}')
+      for jid in ("j", "legacy"):
+        row = {"id": jid, "task_id": "t", "session_id": "s", "created_at": now-10, "status": "running"}
+        if jid == "j":
+          row.update(parent_polls={"status": 2, "result": 3, "during_native_wait": 4},
+                     wait_meter={"finished": 3, "noncached_tokens": 0, "noncached_tokens_windows": 1})
+        (root/("job-"+jid+".json")).write_text(json.dumps(row))
+      (root/"dispatch-rejections.json").write_text(json.dumps({"events":[[now-86400*9,"validation"],[now,"wait_capacity"]]}))
+      report = API["_delegate_analytics"](root, now)
+      self.assertEqual(report["prejob_rejections"]["counts"], {"validation":0,"replan":0,"wait_capacity":1})
+      t = report["totals"]
+      self.assertEqual(t["attempts"], 2)
+      self.assertEqual(t["parent_polls"]["observed_jobs"], 1)
+      self.assertEqual(t["parent_polls"]["during_native_wait"], 4)
+      self.assertEqual(t["wait_meter"]["noncached_tokens"], 0)
+      self.assertIsNone(t["wait_meter"]["model_calls"])
+
   def test_unbound_jobs_visible_without_result_or_prompt_exposure(self):
     with tempfile.TemporaryDirectory() as d:
       root=Path(d)
@@ -574,6 +596,44 @@ class AnalyticsTests(unittest.TestCase):
       self.assertEqual(result["coverage"]["job_refs_omitted"], 1)
       self.assertEqual(result["totals"]["wall_time"]["active"], 1)
       self.assertEqual(result["totals"]["first_pass"]["unknown"], 2)
+
+  def test_fast_trial_preserves_initial_assignment_through_cross_route_rework(self):
+    with tempfile.TemporaryDirectory() as td:
+      root, stamp = Path(td), time.time()
+      (root/"task-index.json").write_text('["t"]')
+      (root/"active.json").write_text('[]')
+      (root/"session-s.json").write_text('{"host_kind":"codex"}')
+      base = dict(agent="codex-reviewer", provider="codex", model="terra", effort="low")
+      fast = dict(agent="company-reviewer", provider="company", model="deepseek-flash", effort="low")
+      rows = []
+      for idx, (item, route, arm, review, messages) in enumerate((
+          ("a",fast,"fast","needs-work",0), ("a",base,None,"accepted",2), ("a",base,None,"pending",8),
+          ("b",base,"control","accepted",1), ("c",base,None,"accepted",0), ("d",base,"fast","accepted",3))):
+        jid = "j" + str(idx)
+        row = dict(id=jid, task_id="t", work_item=item, session_id="s", provider_name=route["provider"],
+          agent=route["agent"], model=route["model"], effort=route["effort"], status="completed", review=review,
+          subject_verdict=None, task_profile={"kind":"documentation"}, complexity="simple",
+          messages=[{}]*messages, created_at=stamp-100+10*idx, finished_at=stamp-95+10*idx,
+          usage={"input_tokens":5,"output_tokens":5}, usage_delta={"inputTokens":4,"outputTokens":6})
+        if arm:
+          row["selection"] = {"experiment":dict(name="bounded-fast-v1", arm=arm, percent=10, baseline=base, challenger=fast)}
+        (root/f"job-{jid}.json").write_text(json.dumps(row))
+        rows.append(jid)
+      (root/"task-t.json").write_text(json.dumps({"id":"t","session_id":"s","jobs":rows}))
+      groups = {r["arm"]:r for r in API["_delegate_analytics"](root,stamp)["fast_route_trial"]}
+      self.assertEqual(set(groups), {"control","fast"})
+      active = groups["fast"]
+      self.assertEqual((active["items"],active["first_accepted"],active["accepted"],active["rework_items"]), (1,0,1,1))
+      self.assertEqual((active["additional_attempts"],active["tell_messages"],active["message_coverage"]), (1,2,1))
+      self.assertEqual((active["noncached_tokens"],active["to_accepted_worker_finish_seconds"]), (20,15))
+      self.assertEqual((groups["control"]["items"],groups["control"]["first_accepted"]), (1,1))
+      self.assertEqual((active["time_coverage"],active["accepted"]), (1,1))
+      accepted = root/"job-j1.json"
+      partial = json.loads(accepted.read_text())
+      partial.pop("finished_at")
+      accepted.write_text(json.dumps(partial))
+      fast_group = next(r for r in API["_delegate_analytics"](root,stamp)["fast_route_trial"] if r["arm"]=="fast")
+      self.assertEqual((fast_group["accepted"],fast_group["time_coverage"],fast_group["to_accepted_worker_finish_seconds"]), (1,0,0))
 
   def test_chain_cost_counts_retries_until_first_accepted_delivery(self):
     with tempfile.TemporaryDirectory() as td:

@@ -53,7 +53,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 
 EVENT_TYPES = ("goal", "task", "claim", "decision", "cmd", "result", "blocker", "next", "done", "note")
 LEASE_DEFAULT_MIN = 45
@@ -750,6 +750,12 @@ def active_task(am: Path, agent: str) -> dict | None:
   return owned[0]
 
 
+def lease_holds_owner(lease: dict | None) -> bool:
+  """Protect an unexpired lease or recent activity from its owning session."""
+  return bool(lease and (lease.get("live") or
+              (lease.get("last_seen_min") is not None and not lease.get("idle"))))
+
+
 def select_target(am: Path, agent: str) -> dict | None:
   """Pick the task a resuming agent should look at, never hiding a claimed one.
 
@@ -768,7 +774,7 @@ def select_target(am: Path, agent: str) -> dict | None:
     if item.get("status") != "claimed":
       continue
     lease = read_lease(am, item["id"])
-    if lease and lease.get("live"):
+    if lease_holds_owner(lease):
       return item
   for status in ("open", "claimed", "blocked"):
     for item in tasks:
@@ -2996,7 +3002,14 @@ def _delegate_analytics_metrics(job: dict, stamp: float) -> dict:
       confidence = "partial"
   elif total is None and (last := number(wait.get("elapsed_seconds"))) is not None:
     seconds, confidence = last, "partial"
-  return {"usage": usage, "wall": wall, "active": active, "wait": seconds, "wait_coverage": confidence}
+  meter = job.get("wait_meter") or {}
+  polls = job.get("parent_polls") or {}
+  def counts(record, keys):
+    return {k: record[k] for k in keys if isinstance(record, dict) and type(record.get(k)) is int
+            and number(record[k]) is not None}
+  return {"polls": counts(polls, ("status", "result", "during_native_wait")),
+          "wait_meter": counts(meter, ("finished", "noncached_tokens", "noncached_tokens_windows", "model_calls", "model_calls_windows")),
+          "usage": usage, "wall": wall, "active": active, "wait": seconds, "wait_coverage": confidence}
 
 
 ROUTE_METHODS = ("cross_backend_plan", "role_auto", "fixed_pair", "unknown")
@@ -3016,6 +3029,61 @@ def _delegate_route_origin(job: dict) -> str:
   if "plan_id" in job and "selection" in job and selection is None and all(job.get(k) for k in ("agent", "model", "effort")):
     return "fixed_pair"
   return "unknown"
+
+
+def _delegate_fast_trial(job: dict) -> tuple | None:
+  """Recover the assigned arm and matched comparison pair from a dispatch receipt."""
+  selection = job.get("selection")
+  trial = selection.get("experiment") if isinstance(selection, dict) else None
+  if not isinstance(trial, dict) or trial.get("name") != "bounded-fast-v1" or trial.get("arm") not in ("control", "fast"):
+    return None
+  def route(label: str) -> tuple | None:
+    row = trial.get(label)
+    if isinstance(row, dict):
+      values = tuple(row.get(k) for k in ("agent", "provider", "model", "effort"))
+      if all(isinstance(v, str) and 0 < len(v) <= 128 for v in values):
+        return values
+    return None
+  base, fast = route("baseline"), route("challenger")
+  expected = base if trial["arm"] == "control" else fast
+  if not base or not fast or expected != tuple(job.get(k) for k in ("agent", "provider_name", "model", "effort")):
+    return None
+  profile = job.get("task_profile")
+  rate = trial.get("percent")
+  if type(rate) is not int or not 1 <= rate <= 25 or not isinstance(profile, dict):
+    return None
+  return trial["arm"], rate, str(profile.get("kind") or "unknown")[:64], str(job.get("complexity") or "unknown")[:64], base, fast
+
+
+def _count_fast_trial(cohorts: dict, chain: list[dict]) -> None:
+  """Credit the original assignment with delivery, including later retries on other routes."""
+  first = chain[0]
+  if not first.get("fast_trial"):
+    return
+  arm, percent, kind, complexity, base, fast = first["fast_trial"]
+  host = first["group"][0]
+  key = (host, kind, complexity, percent, base, fast, arm)
+  row = cohorts.setdefault(key, {"arm": arm, "percent": percent, "host": host, "kind": kind, "complexity": complexity,
+    "baseline": base, "challenger": fast, "items": 0, "first_accepted": 0, "accepted": 0, "rework_items": 0,
+    "additional_attempts": 0, "tell_messages": 0, "message_coverage": 0, "noncached_tokens": 0,
+    "usage_coverage": 0, "to_accepted_worker_finish_seconds": 0, "time_coverage": 0})
+  chain_end = next((i + 1 for i, a in enumerate(chain) if a["review"] == "accepted"), len(chain))
+  through = chain[:chain_end]
+  delivered = through[-1]["review"] == "accepted"
+  row["items"] += 1
+  row["first_accepted"] += first["review"] == "accepted"
+  row["accepted"] += delivered
+  row["rework_items"] += any(a["review"] == "needs_work" for a in through)
+  row["additional_attempts"] += len(through) - 1
+  if all(a.get("tell_messages") is not None for a in through):
+    row["message_coverage"] += 1
+    row["tell_messages"] += sum(a["tell_messages"] for a in through)
+  if delivered and all(a["pre_inference"] or (a["usage"] is not None and not a["active"]) for a in through):
+    row["usage_coverage"] += 1
+    row["noncached_tokens"] += sum(a["usage"][1] for a in through if a["usage"] is not None)
+  if delivered and through[-1]["wall"] is not None:
+    row["time_coverage"] += 1
+    row["to_accepted_worker_finish_seconds"] += through[-1]["created"] + through[-1]["wall"] - first["created"]
 
 
 def _delegate_worker_review(job: dict) -> str:
@@ -3081,6 +3149,8 @@ def _delegate_analytics(root: Path, stamp: float) -> dict:
       "accepted_item_cost": "Complete in-window histories only. Sum worker usage through the first currently accepted "
                             "deliverable, grouped by that accepting route. Elapsed time runs from first dispatch "
                             "to the accepted attempt finishing; parent review latency is unavailable.",
+      "fast_route_trial_time": "Sum from first dispatch to the finish of the first worker whose report is currently accepted. "
+                               "Divide by time_coverage. Parent collection and review latency are unavailable.",
       "wall": "Dispatch to finish, or dispatch to snapshot for open attempts. Whole-attempt time.",
       "wait": "Sum of finished native waits plus an observed live wait. Legacy last-wait only is partial.",
       "index": "Retained task-index and active.json. All retained parents can contribute, including old tasks. "
@@ -3110,6 +3180,20 @@ def _delegate_analytics(root: Path, stamp: float) -> dict:
       coverage["record_errors"] += 1
     return []
 
+  rejection_counts = {"validation": 0, "replan": 0, "wait_capacity": 0}
+  rejection_status = "recorded"
+  try:
+    ledger = read("dispatch-rejections.json")
+    for ts, kind in ledger["events"]:
+      if kind in rejection_counts and start <= ts <= stamp:
+        rejection_counts[kind] += 1
+    if ledger.get("omitted_through", 0) >= start:
+      rejection_status = "partial"
+  except FileNotFoundError:
+    rejection_status = "no_record"
+  except (ValueError, KeyError, TypeError, OSError):
+    rejection_status = "unreadable"
+  result["prejob_rejections"] = {"status": rejection_status, "counts": rejection_counts}
   active_ids = index("active.json")
   active_set = {jid for jid in active_ids[-limits["active"]:] if _valid_delegate_id(jid)}
 
@@ -3180,6 +3264,8 @@ def _delegate_analytics(root: Path, stamp: float) -> dict:
     metrics = _delegate_analytics_metrics(job, stamp)
     jobs[jid] = {
       "task": tid, "item": item, "created": created,
+      "fast_trial": _delegate_fast_trial(job),
+      "tell_messages": len(job["messages"]) if isinstance(job.get("messages"), list) else None,
       "group": (sessions.get(sid), *(dimension(job.get(k)) for k in ("provider_name", "model", "effort"))),
       "subject": subject, "review": _delegate_worker_review(job), "route_origin": _delegate_route_origin(job),
       "infrastructure": job.get("failure_kind") == "infrastructure",
@@ -3241,10 +3327,14 @@ def _aggregate_delegate_analytics(result: dict, jobs: dict[str, dict],
       "subject_verdicts": dict.fromkeys(("passed", "needs-work", "blocked", "unknown"), 0),
       "usage": {"cached_tokens": None, "noncached_tokens": None, "observed": 0, "unknown": 0},
       "wall_time": {"seconds": None, "observed": 0, "active": 0, "unknown": 0},
+      "parent_polls": {"observed_jobs": 0, "status": 0, "result": 0, "during_native_wait": 0},
+      "wait_meter": {"finished": 0, "noncached_tokens": None, "noncached_tokens_windows": 0,
+                     "model_calls": None, "model_calls_windows": 0},
       "native_wait": {"seconds": None, "complete": 0, "live": 0, "partial": 0, "unknown": 0},
     }
 
   totals = bucket()
+  cohorts = {}
   groups: dict[tuple, dict] = {}
   touched: dict[tuple[str, str], dict[tuple, None]] = {}
   history: dict[tuple[str, str], list[dict]] = {}
@@ -3283,6 +3373,12 @@ def _aggregate_delegate_analytics(result: dict, jobs: dict[str, dict],
           wall["observed"] += 1
           wall["active"] += a["active"]
           wall["seconds"] = (wall["seconds"] or 0) + a["wall"]
+        if len(a.get("polls", {})) == 3:
+          b["parent_polls"]["observed_jobs"] += 1
+          for key, count in a["polls"].items():
+            b["parent_polls"][key] += count
+        for key, count in a.get("wait_meter", {}).items():
+          b["wait_meter"][key] = (b["wait_meter"][key] or 0) + count
         wait[a["wait_coverage"]] += 1
         if a["wait"] is not None:
           wait["seconds"] = (wait["seconds"] or 0) + a["wait"]
@@ -3294,6 +3390,7 @@ def _aggregate_delegate_analytics(result: dict, jobs: dict[str, dict],
     chain = sorted(history.get(key, []), key=lambda a: a["created"])
     attempts = [row for row in chain if not row["pre_inference"]]
     if chain and key[0] not in gaps and chain[0]["created"] >= start:
+      _count_fast_trial(cohorts, chain)
       for i, row in enumerate(chain):
         if row["review"] != "accepted":
           continue
@@ -3325,6 +3422,7 @@ def _aggregate_delegate_analytics(result: dict, jobs: dict[str, dict],
       totals["rework"] += 1
       groups[rework["group"]]["rework"] += 1
 
+  result["fast_route_trial"] = sorted(cohorts.values(), key=lambda r: (-r["items"], str(r["baseline"]), r["arm"]))
   result["totals"] = totals
   result["groups"] = sorted(groups.values(), key=lambda b: (-b["attempts"], *(b[k] or "" for k in dimensions)))
   return result
@@ -3402,7 +3500,7 @@ def _work_protocol_summary(am: Path) -> dict[str, Any]:
   work_dir = am / "work"
   summary: dict[str, Any] = {
     "artifacts_count": 0, "stages_count": 0, "watches_waiting": 0, "watches_done": 0,
-    "questions_pending": 0, "questions_total": 0, "recent_watches": [],
+    "questions_pending": 0, "questions_total": 0, "recent_watches": [], "unread_replies": [],
   }
   if not work_dir.is_dir():
     return summary
@@ -3447,6 +3545,10 @@ def _work_protocol_summary(am: Path) -> dict[str, Any]:
     summary["questions_total"] += 1
     if rec.get("status") != "answered":
       summary["questions_pending"] += 1
+    elif (rec.get("consultation") and rec.get("answered_at") and not rec.get("answer_read_at")
+          and rec.get("id") == rid and _valid_delegate_id(rec.get("session_id"))):
+      summary["unread_replies"].append({"id": rid, "session_id": rec["session_id"]})
+
   try:
     stages = 0
     with os.scandir(work_dir) as entries:
@@ -4039,6 +4141,7 @@ const shortTime = value => {
 function parseHash(){
   const h = location.hash || '';
   if (h === '#delegate') return DELEGATE_VIEW;
+  if (/^#delegate\/[A-Za-z0-9_-]{1,100}$/.test(h)) return 'job:' + h.slice(10);
   if (h === '#tasks') return TASKS_VIEW;
   if (h.startsWith('#task/')) {
     try { const tid = decodeURIComponent(h.slice(6)); return tid ? 'task:' + tid : null; }
@@ -4501,7 +4604,6 @@ function renderTaskCard(t, full=false){
       <div class="acts" style="margin-top:0">
         ${!full?`<button class="btn ghost" data-task-jump="${esc(t.id)}">完整档案 ↗</button>`:''}
         <button class="btn ghost" data-copy="am brief --task ${esc(t.id)}">复制 brief 命令</button>
-        ${attn?`<button class="btn ok" data-copy="am claim ${esc(t.id)} --force">复制强占命令</button>`:''}
       </div>
     </div>
     <div class="task-bands">
@@ -4529,6 +4631,27 @@ function renderTaskCard(t, full=false){
   </article>`;
 }
 
+function renderParentActions(d){
+  const rows=[];
+  for(const j of delegateJobs().filter(j=>j.collected_at && j.review==='pending')){
+    rows.push(`<div class="alert-row"><span>待验收 · ${esc(j.label||j.id)}</span><button class="btn ghost" data-open-job="${esc(j.id)}">打开任务</button></div>`);
+  }
+  for(const r of d.monitor?.work_protocol?.unread_replies||[]){
+    const args={session_id:r.session_id,action:'read',payload:{id:r.id},am_root:d.store};
+    const call=JSON.stringify({name:'delegate_exchange',arguments:args});
+    const parent=parentForJob(r);
+    rows.push(`<div class="alert-row"><span>对方已回复 · ${esc(r.id)}</span>
+      ${parent?`<button class="btn ghost" data-jump="${esc(parent.short)}">原会话</button>`:''}
+      <button class="btn ghost" data-copy="${esc(call)}">复制原会话读取参数</button></div>`);
+  }
+  for(const t of (d.tasks||[]).filter(t=>INFLIGHT_TASKS.has(t.status) && t.lease_expired &&
+      ['silent','unobserved'].includes(t.expired_lease_activity))){
+    rows.push(`<div class="alert-row"><span>核实是否接管 · ${esc(t.title||t.id)} · ${esc(expiredLeaseLabel(t))}</span>
+      <button class="btn ghost" data-task-jump="${esc(t.id)}">查看任务与持有人</button></div>`);
+  }
+  return rows.length?`<section class="mon-card"><h3>主会话待办 ${chip('ghost',rows.length)}</h3><div class="alert-list">${rows.join('')}</div></section>`:'';
+}
+
 function renderSummary(){
   const d = S.data, ov = d.delegate_overview || {};
   const tasks = (d.tasks||[]).filter(t=>INFLIGHT_TASKS.has(t.status));
@@ -4551,6 +4674,7 @@ function renderSummary(){
     ${tile(attnCount,'需关注告警',attnCount?'warn':'ok',attnCount?'建议检查租约或失败':'全部健康')}
     ${tile(d.session_loading?'—':wfs.length,'工作流',wfs.length?'acc':'',`${mon.events_total ?? 0} 条日志事件`)}</div>`;
 
+  h += renderParentActions(d);
   h += `<div class="sec-t">全局监控面板</div><div class="mon-grid">${renderQuotaCard(ov)}${renderAlertsCard(d, ov)}</div>`;
 
   if (main) {
@@ -4683,6 +4807,8 @@ function renderDelegateAnalytics(){
     ${c.unplaced_jobs?`时间无法归入窗口 ${c.unplaced_jobs} 次。`:''}
     ${c.tasks_with_history_gaps?`历史有缺口的父任务 ${c.tasks_with_history_gaps} 项。`:''}</div>`;
 
+  const r=data.prejob_rejections;
+  if(r) h+=`<div class="source-note">建单前拒绝（已通过宿主身份检查的工具调用，含重试；授权失败及进入工具前的错误未计入）：${r.status==='unreadable'?'读取失败':r.status==='no_record'?'暂无记录':`参数或策略校验 ${r.counts.validation} · 需重规划 ${r.counts.replan} · 等待容量 ${r.counts.wait_capacity}${r.status==='partial'?' · 部分覆盖':''}`}</div>`;
   const metrics=g=>{
     const f=g.first_pass, w=g.wall_time, n=g.native_wait, u=g.usage, s=g.subject_verdicts, a=g.accepted_item_cost;
     return `<dl class="kv">
@@ -4694,6 +4820,8 @@ function renderDelegateAnalytics(){
       <dt>已观测 Tokens</dt><dd>缓存 ${formatNumber(u.cached_tokens)} · 未缓存输入 + 缓存写入 + 输出 ${formatNumber(u.noncached_tokens)} · 有记录 ${u.observed} / 未知 ${u.unknown}</dd>
       <dt>执行经过时间</dt><dd>${duration(w.seconds)} · 有记录 ${w.observed}（含进行中 ${w.active}）· 未知 ${w.unknown}</dd>
       ${a?`<dt>每个已验收工作项</dt><dd>平均非缓存用量 ${a.measured_usage_items?formatNumber(Math.round(a.noncached_tokens_sum/a.measured_usage_items)):'未知'}（${a.measured_usage_items}/${a.items} 项） · 平均经过时间 ${duration(a.measured_time_items?a.elapsed_seconds_sum/a.measured_time_items:null)}（${a.measured_time_items}/${a.items} 项） · 含跨路由 ${a.cross_route_items} 项</dd>`:''}
+      ${g.parent_polls?`<dt>父会话主动查询</dt><dd>状态 ${g.parent_polls.status} · 结果 ${g.parent_polls.result} · 原生等待期间 ${g.parent_polls.during_native_wait}（覆盖 ${g.parent_polls.observed_jobs}/${g.attempts} 次执行，仅返回活动状态的查询）</dd>`:''}
+      ${g.wait_meter?`<dt>等待边界用量</dt><dd>非缓存 Tokens ${g.wait_meter.noncached_tokens_windows?formatNumber(g.wait_meter.noncached_tokens):"未知"}（${g.wait_meter.noncached_tokens_windows}/${g.wait_meter.finished} 次等待可测） · 模型调用 ${g.wait_meter.model_calls_windows?formatNumber(g.wait_meter.model_calls):"未知"}（${g.wait_meter.model_calls_windows}/${g.wait_meter.finished} 次可测）</dd>`:''}
       <dt>原生等待</dt><dd>${duration(n.seconds)} · 完整 ${n.complete} · 正在等 ${n.live} · 部分 ${n.partial} · 未知 ${n.unknown}</dd>
     </dl>`;
   };
@@ -4701,7 +4829,18 @@ function renderDelegateAnalytics(){
     <details class="job-details" data-panel="analytics-method"><summary>统计口径</summary><div class="source-note">
     工作项按父任务 ID 和工作项 ID 去重，切换路由时可出现在多组。首轮使用最早派发的当前验收记录，并排除已知未启动推理的失败或取消。确认返工归到窗口内首次明确要求该成果返工的执行组。
     每个已验收工作项只取窗内历史完整的工作项，计入首派至首个获验收成果执行结束之间的重试，归入交付该成果的路由。人工验收耗时未知。
-    时间为所选执行的全程累计，可有并行；旧版只记录最后一次等待时计入部分测量。Tokens 为记录中的用量。</div></details>`;
+    时间为所选执行的全程累计，可有并行；旧版只记录最后一次等待时计入部分测量。Tokens 为记录中的用量。等待边界显示后端累计计数的已观测差值，更新可能延迟；两端没有独立样本时为未知。父会话查询排除托管等待器内部检查。</div></details>`;
+  if(data.fast_route_trial?.length){
+    h+='<details class="job-details" data-panel="fast-route-trial"><summary>低风险路由试验</summary><div class="source-note">同宿主、任务类型、难度及候选组合可比较。每个工作项只分配一组，统计至首次验收；未验收项统计至当前快照。</div>';
+    for(const r of data.fast_route_trial){
+      const cost=r.usage_coverage?formatNumber(Math.round(r.noncached_tokens/r.usage_coverage)):'未知';
+      h+=`<section class="mon-card"><h3>${esc(r.arm==='fast'?'快速组':'常规组')} · ${esc([r.host,r.kind,r.complexity].join(' / '))}</h3>
+      <div class="sub">${esc(r.baseline.join(' / '))} → ${esc(r.challenger.join(' / '))} · 分流 ${r.percent}%</div>
+      <p>工作项 ${r.items} · 首轮通过 ${r.first_accepted} · 已验收 ${r.accepted} · 返工 ${r.rework_items} · 后续派发 ${r.additional_attempts} · 父会话补充指令 ${r.tell_messages}（覆盖 ${r.message_coverage}/${r.items} 项）</p>
+      <div class="sub">已验收项平均非缓存用量 ${cost}（${r.usage_coverage}/${r.accepted}） · 首派至首个获验收成果的 worker 结束，平均 ${duration(r.time_coverage?r.to_accepted_worker_finish_seconds/r.time_coverage:null)}（${r.time_coverage}/${r.accepted}）</div></section>`;
+    }
+    h+='</details>';
+  }
   const groups=data.groups.filter(g=>!S.q||matchQuery([g.parent_host,agentLabel(g.parent_host),g.provider,g.model,g.effort],S.q));
   h+=`<div class="sec-t">按发起宿主 / 后端 / 模型 / 推理强度分组（${groups.length}）</div>`;
   h+=groups.length ? `<div class="delegate-grid">${groups.slice(0,analytics.limit).map(g=>`
@@ -4854,7 +4993,15 @@ function renderDetail(short){
 
 function renderPane(){
   const pane=document.getElementById('pane'), top=pane.scrollTop;
+  if (!String(S.sel).startsWith('job:')) S.openedJobDetail=null;
   if(S.sel===DELEGATE_VIEW) renderDelegates();
+  else if(typeof S.sel==='string' && S.sel.startsWith('job:')){
+    const job=delegateJobs().find(j=>j.id===S.sel.slice(4));
+    drawPane('<button class="btn" data-view="delegate">全部子任务</button>' +
+      (job?jobCard(job):'<div class="empty-box">当前索引中未找到该子任务。</div>'));
+    const details=pane.querySelector('details[data-job]');
+    if(details && S.openedJobDetail!==job.id){ details.open=true; S.openedJobDetail=job.id; }
+  }
   else if(S.sel===TASKS_VIEW) renderTasks();
   else if(typeof S.sel==='string' && S.sel.startsWith('task:')) renderTaskDetail(S.sel.slice(5));
   else if(S.sel) renderDetail(S.sel);
@@ -4866,6 +5013,7 @@ function select(short){
   S.sel=short||null;
   let hash='';
   if(S.sel===DELEGATE_VIEW) hash='#delegate';
+  else if(typeof S.sel==='string' && S.sel.startsWith('job:')) hash='#delegate/'+encodeURIComponent(S.sel.slice(4));
   else if(S.sel===TASKS_VIEW) hash='#tasks';
   else if(typeof S.sel==='string' && S.sel.startsWith('task:')) hash='#task/'+encodeURIComponent(S.sel.slice(5));
   history.replaceState(null,'',location.pathname+location.search+hash);
@@ -4891,7 +5039,7 @@ async function tick(force){
     const sig=JSON.stringify([d.goal,d.tasks,d.sessions,d.hidden,d.active,d.main&&d.main.short,d.counts,d.monitor,d.delegate_overview]);
     if(!force && sig===S.sig) return;
     S.sig=sig; S.data=d;
-    const isSpecial = !S.sel || S.sel===DELEGATE_VIEW || S.sel===TASKS_VIEW || (typeof S.sel==='string' && S.sel.startsWith('task:'));
+    const isSpecial = String(S.sel).startsWith('job:') || !S.sel || S.sel===DELEGATE_VIEW || S.sel===TASKS_VIEW || (typeof S.sel==='string' && S.sel.startsWith('task:'));
     if(!isSpecial && ![...(d.sessions||[]),...(d.hidden||[])].some(r=>r.short===S.sel)) S.sel=null;
     updateStatsBar();
     renderNav(); renderPane();
@@ -4920,6 +5068,7 @@ async function tickDelegate(force){
 document.addEventListener('click', e => {
   const trusted = e.isTrusted !== false;
   const jump=e.target.closest('[data-jump]'); if(jump){ select(jump.dataset.jump); return; }
+  const job=e.target.closest('[data-open-job]'); if(job){select('job:'+job.dataset.openJob);return;}
   const tjump=e.target.closest('[data-task-jump]'); if(tjump){ select('task:'+tjump.dataset.taskJump); return; }
   const view=e.target.closest('[data-view]'); if(view){
     if(view.dataset.view==='delegate') select(DELEGATE_VIEW);
@@ -5375,7 +5524,7 @@ def task_table(am: Path, tasks: list[dict]) -> list[str]:
   lines = [T("tt.header"), "|---|---|---|---|---|"]
   for item in tasks:
     lease = read_lease(am, item["id"])
-    if lease and lease.get("live"):
+    if lease_holds_owner(lease):
       raw_sid = str(lease.get("session") or "")
       lease_agent = str(lease.get("agent") or "?")
       tag = short_session(lease_agent, raw_sid)[:8] if raw_sid else ""
@@ -5505,7 +5654,7 @@ def render_brief(am: Path, cfg: dict, agent: str, budget_tokens: int, events: li
     lease = read_lease(am, target["id"])
     out.append(T("b.id", id=target["id"], title=target.get("title", "")))
     out.append(T("b.status", status=target.get("status"), owner=target.get("owner") or T("b.unclaimed")))
-    if lease and lease.get("live"):
+    if lease_holds_owner(lease):
       holder = lease.get("agent")
       session = str(lease.get("session") or "")
       shown_sid = short_session(str(holder or ""), session) if session else ""
@@ -5793,9 +5942,9 @@ def claim_record(am: Path, cfg: dict, args: argparse.Namespace, record: dict,
       die(f"task '{record['id']}' is cancelled")
     lease = read_lease(am, record["id"], strict=True)
     mine = bool(lease) and lease.get("agent") == args.agent
-    if mine and lease.get("session") and session["id"]:
+    if mine and lease.get("session"):
       mine = lease["session"] == session["id"]
-    if lease and lease.get("live") and not mine and not args.force:
+    if lease_holds_owner(lease) and not mine and not args.force:
       holder = lease.get("session") or "(unknown session)"
       idle = lease.get("last_seen_min")
       seen = T("b.seen", m=idle) if idle is not None else ""
@@ -6677,7 +6826,7 @@ def build_parser() -> argparse.ArgumentParser:
 
   p = sub.add_parser("work", help="local artifacts, bounded questions and completion receipts (no model)")
   p.add_argument("action", choices=("publish","search","get","configure","ask","inbox","reply","watch","poll","ack","stage","stage-check",
-                                   "offer","withdraw","discover","consult","read","notices"))
+                                   "offer","withdraw","discover","consult","read","notice-ack","notices"))
   p.add_argument("--wait",type=int,default=0,metavar="SECONDS")
   p.set_defaults(func=cmd_work)
 
