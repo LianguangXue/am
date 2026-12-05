@@ -64,6 +64,13 @@ class OverviewTests(unittest.TestCase):
       self.assertEqual((row["conversation"],row["subject_verdict"],row["native_wait_seconds"]),("unknown","needs-work",21))
       self.assertEqual((row["checkpoint_file"],row["computation_progress"]["completed"]),("stage.manifest",2))
       self.assertNotIn("PRIVATE_",json.dumps(overview))
+      record["agy_session"]={"status":"archived","archive_path":"PRIVATE_PATH"}
+      path.write_text(json.dumps(record))
+      API["DELEGATE_VIEW_CACHE"].clear()
+      API["DELEGATE_RECORD_CACHE"].clear()
+      readback=API["delegate_overview"]({"delegate_state_dir":d})
+      self.assertEqual(readback["jobs"][0]["conversation"],"archived")
+      self.assertNotIn("PRIVATE_",json.dumps(readback))
   def test_durable_queue_is_active_before_worker_claim(self):
     with tempfile.TemporaryDirectory() as d:
       root=Path(d)
